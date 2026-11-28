@@ -1273,6 +1273,43 @@ def test_live_stream_poll_default_is_one_second():
     print("PASS ab) LIVE_STREAM_POLL_SECONDS defaults to 1s, env override works")
 
 
+def test_poll_loop_heartbeat_sets_status_connected():
+    """ac) Bot Status stuck on "reconnecting" while ticks flowed: the
+    status was only written at connect and in the reconnect finally,
+    so one failed "connected" write left it wrong for a whole run.
+    The poll loop now re-asserts "connected" whenever candles are
+    stored, so the status follows reality within a minute."""
+    db, tmp = _tmp_db()
+    db.set_state("live_stream_status", "reconnecting")
+    start = int(datetime(2026, 11, 28, 12, 0, 30, tzinfo=timezone.utc).timestamp())
+    clock = _FakeClock(start)
+    cur_min = start - (start % 60)
+    prev_min = cur_min - 60
+    ticks = {"BTCUSD_otc": [
+        {"time": prev_min + 5, "price": 100.0},
+        {"time": prev_min + 40, "price": 101.0},
+        {"time": cur_min + 5, "price": 102.0},
+    ]}
+    session = FakeSession(event_from_poll=999, ticks=ticks,
+                          tail_candles=[])
+    real_time = live_stream.time
+    live_stream.time = clock
+    try:
+        asyncio.run(live_stream._poll_loop(
+            db, session, _ClockSleep(clock, max_calls=5),
+            assets=["BTCUSD_otc"]))
+    except _StopLoop:
+        pass
+    finally:
+        live_stream.time = real_time
+    # The previous minute was stored, so the heartbeat must have run.
+    rows = _candles_for(db, "BTCUSD_otc", "2026-11-28")
+    assert prev_min in {r["time"] for r in rows}, rows
+    assert db.get_state("live_stream_status") == "connected", \
+        db.get_state("live_stream_status")
+    print("PASS ac) poll loop re-asserts live_stream_status=connected while ticking")
+
+
 if __name__ == "__main__":
     test_stream_stores_generated_candles()
     test_stream_reconnects_and_tail_fills()
@@ -1306,4 +1343,5 @@ if __name__ == "__main__":
     test_payouts_refresh_every_two_minutes()
     test_poll_loop_publishes_live_ticks()
     test_live_stream_poll_default_is_one_second()
+    test_poll_loop_heartbeat_sets_status_connected()
     print("ALL LIVE-STREAM TESTS PASSED")

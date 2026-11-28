@@ -702,6 +702,13 @@ async def _poll_loop(db, session, sleep, assets=(), never_cool=None):
             quiet_polls = 0
             drop_polls = 0
             _safe_set_state(db, "live_stream_last_seen", utc_iso(dhaka_now()))
+            # Heartbeat (the owner, 2026-11-28): the status is only
+            # written at connect and in the reconnect finally, so one
+            # failed "connected" write left Bot Status stuck on
+            # "reconnecting" for a whole run even while ticks flowed.
+            # Re-assert it whenever candles are stored, so the status
+            # follows reality within a minute.
+            _safe_set_state(db, "live_stream_status", "connected")
             if inserted:
                 logger.info("live stream: %d new candles", inserted)
             if tick_inserted:
