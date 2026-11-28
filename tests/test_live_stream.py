@@ -386,7 +386,9 @@ def test_stream_logs_dropped_events():
                "high": 101.5, "low": 100.0, "close": 101.0}
     session = FakeSession(event_from_poll=1, event_dict=no_open,
                           tail_candles=[])
-    msgs = _run_with_log_capture(db, session, max_calls=15)
+    # 65 polls: the diagnostic fires after ~60s of drops, and at a 1s
+    # poll that is 60 polls (diag_polls = 60 // poll).
+    msgs = _run_with_log_capture(db, session, max_calls=65)
     hit = [m for m in msgs if "0 candles stored" in m]
     assert hit, msgs
     assert "open=False" in hit[0], hit
@@ -400,7 +402,9 @@ def test_stream_logs_silence():
     server is silent or the subscription is not delivering."""
     db, tmp = _tmp_db()
     session = FakeSession(event_from_poll=999, tail_candles=[])
-    msgs = _run_with_log_capture(db, session, max_calls=15)
+    # 65 polls: the diagnostic fires after ~60s of silence, and at a
+    # 1s poll that is 60 polls (diag_polls = 60 // poll).
+    msgs = _run_with_log_capture(db, session, max_calls=65)
     hit = [m for m in msgs if "no candle-generated events" in m]
     assert hit, msgs
     assert "2 assets subscribed" in hit[0], hit
@@ -693,9 +697,11 @@ def test_stream_reconnects_when_one_asset_goes_silent():
     logger = logging.getLogger("littlematrix.live_stream")
     logger.addHandler(cap)
     try:
+        # 500 polls at a 1s poll = 500s of fake time: ETH goes silent
+        # at +180s and the 3-min silence check fires at ~+306s.
         asyncio.run(live_stream.live_stream_loop(
             db=db, session_factory=lambda: session,
-            sleep=_ClockSleep(clock, max_calls=300)))
+            sleep=_ClockSleep(clock, max_calls=500)))
     except _StopLoop:
         pass
     finally:
@@ -841,9 +847,12 @@ def test_never_ticked_cooldown_bounds_reconnects():
     old_cool = live_stream._NEVER_TICKED_COOLDOWN_SECONDS
     live_stream._NEVER_TICKED_COOLDOWN_SECONDS = 60
     try:
+        # 600 polls at a 1s poll = 600s of fake time: each
+        # never-ticked cycle takes ~191s (180s grace + 10s backoff),
+        # so two reconnects land inside the window.
         asyncio.run(live_stream.live_stream_loop(
             db=db, session_factory=lambda: session,
-            sleep=_ClockSleep(clock, max_calls=300)))
+            sleep=_ClockSleep(clock, max_calls=600)))
     except _StopLoop:
         pass
     finally:
@@ -925,9 +934,11 @@ def test_disconnect_detector_records_stopped():
     real_time = live_stream.time
     live_stream.time = clock
     try:
+        # 500 polls at a 1s poll = 500s of fake time: ETH goes silent
+        # at +180s and the 3-min silence check fires at ~+306s.
         asyncio.run(live_stream.live_stream_loop(
             db=db, session_factory=lambda: session,
-            sleep=_ClockSleep(clock, max_calls=300)))
+            sleep=_ClockSleep(clock, max_calls=500)))
     except _StopLoop:
         pass
     finally:
@@ -1063,9 +1074,12 @@ def test_poll_loop_runs_while_tail_fill_is_slow():
     real_time = live_stream.time
     live_stream.time = clock
     try:
+        # 130 polls at a 1s poll = 130s of fake time: the 12:00 minute
+        # closes at +60s and the 12:01 minute at +120s, so live tick
+        # candles are stored while the tail-fill is still fetching.
         asyncio.run(live_stream.live_stream_loop(
             db=db, session_factory=lambda: session,
-            sleep=_YieldingClockSleep(clock, max_calls=30)))
+            sleep=_YieldingClockSleep(clock, max_calls=130)))
     except _StopLoop:
         pass
     finally:
@@ -1136,9 +1150,11 @@ def test_tick_filter_drops_bad_tick_in_loop():
     real_time = live_stream.time
     live_stream.time = clock
     try:
+        # 200 polls at a 1s poll = 200s of fake time: the minute with
+        # the bad tick (offset 1) closes at +120s.
         asyncio.run(live_stream.live_stream_loop(
             db=db, session_factory=lambda: session,
-            sleep=_ClockSleep(clock, max_calls=40)))
+            sleep=_ClockSleep(clock, max_calls=200)))
     except _StopLoop:
         pass
     finally:
@@ -1169,17 +1185,92 @@ def test_payouts_refresh_every_two_minutes():
     real_time = live_stream.time
     live_stream.time = clock
     try:
+        # 300 polls at a 1s poll = 300s of fake time -> refreshes at
+        # ~0s, ~120s, ~240s.
         asyncio.run(live_stream.live_stream_loop(
             db=db, session_factory=lambda: session,
-            sleep=_ClockSleep(clock, max_calls=60)))
+            sleep=_ClockSleep(clock, max_calls=300)))
     except _StopLoop:
         pass
     finally:
         live_stream.time = real_time
-    # 60 polls x 5s = 300s of fake time -> refreshes at ~0s, ~120s, ~240s.
+    # 300 polls x 1s = 300s of fake time -> refreshes at ~0s, ~120s, ~240s.
     assert len(calls) >= 2, calls
     assert db.get_payouts(), "no payouts stored"
     print("PASS z) stream refreshes payouts every 2 minutes")
+
+
+def test_poll_loop_publishes_live_ticks():
+    """aa) The candle viewer needs the FORMING candle: the poll loop
+    publishes it per asset under the DB state key `live_ticks` as
+    {asset: {"minute": "YYYY-MM-DD HH:MM" (UTC), "open", "high",
+    "low", "close", "ts"}} where ts is the newest tick's Unix
+    seconds. Only assets that ticked in the poll are included — an
+    asset with no ticks is absent (STALE to the viewer) — and the
+    forming minute is not stored as a closed candle."""
+    import json
+
+    db, tmp = _tmp_db()
+    start = int(datetime(2026, 11, 28, 12, 0, 30, tzinfo=timezone.utc).timestamp())
+    clock = _FakeClock(start)
+    cur_min = start - (start % 60)
+    ticks = {"BTCUSD_otc": [
+        {"time": cur_min + 5, "price": 100.0},
+        {"time": cur_min + 20, "price": 101.0},
+        {"time": cur_min + 40, "price": 99.5},
+        {"time": cur_min + 55, "price": 100.5},
+    ]}
+    session = FakeSession(event_from_poll=999, ticks=ticks,
+                          tail_candles=[])
+    real_time = live_stream.time
+    live_stream.time = clock
+    try:
+        asyncio.run(live_stream._poll_loop(
+            db, session, _ClockSleep(clock, max_calls=5),
+            assets=["BTCUSD_otc", "ETHUSD_otc"]))
+    except _StopLoop:
+        pass
+    finally:
+        live_stream.time = real_time
+    raw = db.get_state("live_ticks")
+    assert raw, "live_ticks state was never written"
+    data = json.loads(raw)
+    assert "BTCUSD_otc" in data, data
+    tick = data["BTCUSD_otc"]
+    assert tick["minute"] == "2026-11-28 12:00", tick
+    assert (tick["open"], tick["high"], tick["low"], tick["close"]) == \
+        (100.0, 101.0, 99.5, 100.5), tick
+    assert tick["ts"] == cur_min + 55, tick
+    # ETHUSD never ticked in the run — absent, i.e. STALE to the viewer.
+    assert "ETHUSD_otc" not in data, data
+    # The forming minute is live only — not a closed DB candle.
+    rows = _candles_for(db, "BTCUSD_otc", "2026-11-28")
+    assert cur_min not in {r["time"] for r in rows}, rows
+    print("PASS aa) poll loop publishes the forming candle as live_ticks")
+
+
+def test_live_stream_poll_default_is_one_second():
+    """ab) The poll default is 1 second (was 5) so the live tick the
+    viewer reads updates every second; the env override still works."""
+    import importlib
+    import os
+
+    assert config.LIVE_STREAM_POLL_SECONDS == 1, \
+        config.LIVE_STREAM_POLL_SECONDS
+    old = os.environ.get("LIVE_STREAM_POLL_SECONDS")
+    os.environ["LIVE_STREAM_POLL_SECONDS"] = "7"
+    try:
+        importlib.reload(config)
+        assert config.LIVE_STREAM_POLL_SECONDS == 7, \
+            config.LIVE_STREAM_POLL_SECONDS
+    finally:
+        if old is None:
+            os.environ.pop("LIVE_STREAM_POLL_SECONDS", None)
+        else:
+            os.environ["LIVE_STREAM_POLL_SECONDS"] = old
+        importlib.reload(config)
+    assert config.LIVE_STREAM_POLL_SECONDS == 1
+    print("PASS ab) LIVE_STREAM_POLL_SECONDS defaults to 1s, env override works")
 
 
 if __name__ == "__main__":
@@ -1213,4 +1304,6 @@ if __name__ == "__main__":
     test_tick_filter_drops_spike_and_keeps_shift()
     test_tick_filter_drops_bad_tick_in_loop()
     test_payouts_refresh_every_two_minutes()
+    test_poll_loop_publishes_live_ticks()
+    test_live_stream_poll_default_is_one_second()
     print("ALL LIVE-STREAM TESTS PASSED")

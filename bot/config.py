@@ -138,8 +138,13 @@ LIVE_STREAM_PERIOD = int(os.getenv("LIVE_STREAM_PERIOD", "60") or 60)
 # Seconds between subscribe requests (flooding the server with 90
 # subscribes at once risks a ban/rate-limit — see pyquotex README).
 LIVE_STREAM_SUBSCRIBE_DELAY = float(os.getenv("LIVE_STREAM_SUBSCRIBE_DELAY", "0.2") or 0.2)
-# Seconds between checks for newly closed candles.
-LIVE_STREAM_POLL_SECONDS = float(os.getenv("LIVE_STREAM_POLL_SECONDS", "5") or 5)
+# Seconds between checks for newly closed candles. 1 second since
+# 2026-11-28 (was 5): the poll loop also publishes the live tick for
+# the candle viewer, so the forming candle must update every second.
+# All loop checks (staleness, payout refresh, flow tracking,
+# diagnostics) are time-based, not cycle-based, so a 1s poll only
+# re-reads the local tick buffers more often — no extra Quotex load.
+LIVE_STREAM_POLL_SECONDS = float(os.getenv("LIVE_STREAM_POLL_SECONDS", "1") or 1)
 # Minutes an asset may stay quiet (while others still tick) before
 # the stream treats its subscription as broken and reconnects — the
 # per-asset silence trigger and the never-ticked grace both use this.

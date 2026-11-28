@@ -74,6 +74,20 @@ _TAIL_FILL_SKIP_SECONDS = 120
 # Payout refresh interval (the owner, 2026-11-28): the live stream
 # refreshes the payout snapshot this often, reusing its own session.
 _PAYOUT_REFRESH_SECONDS = 120
+# Live ticks for the candle viewer (the owner, 2026-11-28): the DB
+# stores only CLOSED candles, so the viewer cannot draw the forming
+# (live) candle from the DB alone. The poll loop publishes the
+# forming 1-minute candle per asset under this DB state key as JSON:
+# {asset: {"minute": "YYYY-MM-DD HH:MM" (UTC), "open": float,
+# "high": float, "low": float, "close": float, "ts": int}} where ts
+# is the Unix seconds (UTC) of the asset's newest tick this poll.
+# Only assets that ticked in this poll are included — a missing
+# entry means that asset is STALE to the viewer. The forming candle
+# comes straight from the tick buckets _store_tick_candles already
+# builds (open = first tick of the minute, close = latest, high/low
+# = extremes), so the viewer gets the true intra-minute high/low
+# even if the page just loaded — no extra Quotex request.
+_LIVE_TICKS_STATE_KEY = "live_ticks"
 # Disconnect detector (the owner, 2026-11-28): per-asset candle-flow
 # transitions are stored under this DB state key as JSON
 # {"stopped": [[asset, "HH:MM"], ...], "resumed": [[asset, "HH:MM"],
@@ -413,6 +427,57 @@ def _store_tick_candles(db, ticks, period, buckets, built_until, now_s):
     return inserted, n_assets, newest_ts
 
 
+def _publish_live_ticks(db, ticks, tick_buckets, now_s, period):
+    """Publish the forming (live) candle per asset for the viewer.
+
+    `tick_buckets` is the loop's own bucket dict — _store_tick_candles
+    has just popped the closed minutes out of it, so the only minute
+    left per asset is the one still forming. Only assets that ticked
+    in THIS poll are included (a missing entry means STALE to the
+    viewer); when nothing ticked at all an empty dict is written so
+    stale entries are cleared instead of lingering. The write goes
+    through _safe_set_state and the whole helper never raises — a
+    failed publish must never break the poll loop.
+    """
+    try:
+        cur_min = now_s - (now_s % period)
+        minute_str = datetime.fromtimestamp(
+            cur_min, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+        out = {}
+        for asset, tick_list in (ticks or {}).items():
+            if not tick_list:
+                continue
+            candle = (tick_buckets or {}).get(asset, {}).get(cur_min)
+            if candle is None:
+                continue
+            newest = None
+            for t in tick_list:
+                try:
+                    ts = float(t["time"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if ts > 1e11:  # milliseconds — normalize to seconds
+                    ts /= 1000.0
+                if newest is None or ts > newest:
+                    newest = ts
+            if newest is None:
+                continue
+            try:
+                out[asset] = {
+                    "minute": minute_str,
+                    "open": float(candle["open"]),
+                    "high": float(candle["high"]),
+                    "low": float(candle["low"]),
+                    "close": float(candle["close"]),
+                    "ts": int(newest),
+                }
+            except (KeyError, TypeError, ValueError):
+                continue
+        _safe_set_state(db, _LIVE_TICKS_STATE_KEY, json.dumps(out))
+    except Exception as exc:  # noqa: BLE001 - publish must not kill the loop
+        logger.warning("live stream: could not publish live ticks: %s", exc)
+
+
 async def _poll_loop(db, session, sleep, assets=(), never_cool=None):
     """Watch for newly closed candles and store them.
 
@@ -626,6 +691,12 @@ async def _poll_loop(db, session, sleep, assets=(), never_cool=None):
             tick_inserted, tick_assets, newest_ts = 0, 0, None
         if newest_ts is not None:
             tick_age = max(0, now_s - int(newest_ts))
+        # Live ticks for the candle viewer (2026-11-28): publish the
+        # forming candle per asset, once per poll, AFTER the ticks
+        # were filtered and the closed minutes stored — so the
+        # published high/low are the true intra-minute extremes and
+        # a bad tick never reaches the viewer. Never raises.
+        _publish_live_ticks(db, ticks, tick_buckets, now_s, period)
         if inserted or tick_inserted:
             last_any = time.monotonic()
             quiet_polls = 0
