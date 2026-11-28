@@ -84,6 +84,52 @@ USDT_AMOUNT = os.getenv("USDT_AMOUNT", "5").strip() or "5"
 # The Join button uses this link. When empty, the button links to
 # t.me/<REQUIRED_CHANNEL> instead.
 CHANNEL_INVITE_LINK = os.getenv("CHANNEL_INVITE_LINK", "").strip()
+# Second channel (the owner, 2026-11-28): the bot gate requires
+# members to join BOTH channels, and Auto Live signals can go to
+# either or both. Same shape as channel 1. Empty = channel 2 off.
+REQUIRED_CHANNEL_2 = os.getenv("REQUIRED_CHANNEL_2", "").strip()
+CHANNEL_INVITE_LINK_2 = os.getenv("CHANNEL_INVITE_LINK_2", "").strip()
+
+_gate_warn_done = set()
+
+
+def required_channels():
+    """Configured channels as [(channel_id, invite_link)], Blue Fish
+    first, channel 2 second. Channel 2 is included only when its ID
+    is set (its invite link may still be empty)."""
+    out = []
+    ch1 = (REQUIRED_CHANNEL or "").strip()
+    if ch1:
+        out.append((ch1, (CHANNEL_INVITE_LINK or "").strip()))
+    ch2 = (REQUIRED_CHANNEL_2 or "").strip()
+    if ch2:
+        out.append((ch2, (CHANNEL_INVITE_LINK_2 or "").strip()))
+    return out
+
+
+def enforced_channels():
+    """Channels the membership gate enforces: channel 1 when its ID
+    is set, and channel 2 only when BOTH its ID and invite link are
+    set — so there is always a Join button for an enforced channel.
+    Logs a warning (once per process) when channel 2's ID is set
+    but its invite link is missing."""
+    out = []
+    ch1 = (REQUIRED_CHANNEL or "").strip()
+    if ch1:
+        out.append((ch1, (CHANNEL_INVITE_LINK or "").strip()))
+    ch2 = (REQUIRED_CHANNEL_2 or "").strip()
+    if ch2:
+        link2 = (CHANNEL_INVITE_LINK_2 or "").strip()
+        if link2:
+            out.append((ch2, link2))
+        elif "ch2" not in _gate_warn_done:
+            _gate_warn_done.add("ch2")
+            import logging
+            logging.getLogger("littlematrix.config").warning(
+                "REQUIRED_CHANNEL_2 is set but CHANNEL_INVITE_LINK_2 is "
+                "missing — channel 2 is not enforced until its invite "
+                "link is set")
+    return out
 DATA_MODE = os.getenv("DATA_MODE", "sample")  # sample | live | db
 # Render webhook: set WEBHOOK_URL to the public HTTPS base URL of the
 # Render web service, e.g. https://blue-fish-prime-bot.onrender.com

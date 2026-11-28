@@ -436,7 +436,9 @@ def test_auto_live_menu_pick_and_toggle():
 
 def test_auto_live_menu_mtg_and_channel():
     """j) The dashboard: MTG1/Non-MTG toggle flips the stored mode;
-    the Send to Channel toggle is owner-only."""
+    the Send to Channel button is owner-only and opens the channel
+    picker (the owner, 2026-11-28): pick a channel, pick its assets,
+    Next saves and turns it ON; Turn OFF stops it, keeping assets."""
     import bot.handlers as handlers
     from tests.test_multiselect import (
         FakeContext, FakeQuery, _button, _drive, _load_today)
@@ -446,30 +448,66 @@ def test_auto_live_menu_mtg_and_channel():
     restore = _setup_candles(db)
     restore_users = _setup_users()
     old_admins = config_mod.ADMIN_USER_IDS
+    old_ch1, old_ch2 = config_mod.REQUIRED_CHANNEL, config_mod.REQUIRED_CHANNEL_2
+    old_inv2 = config_mod.CHANNEL_INVITE_LINK_2
     try:
+        config_mod.REQUIRED_CHANNEL = "-100123"
+        config_mod.REQUIRED_CHANNEL_2 = "-100456"
+        config_mod.CHANNEL_INVITE_LINK_2 = "https://t.me/+test2"
+        handlers._member_cache.clear()
+        handlers._member_channel_cache.clear()
         ctx = FakeContext()
         q = FakeQuery("menu_autolive")
         _drive(ctx, q, "menu_autolive")
         # Non-admin (999): no channel button.
-        assert _button(q, "autolive_channel") is None
+        assert _button(q, "autolive_channels") is None
         assert _button(q, "autolive_mtg").text == "Mode: Non-MTG"
         _drive(ctx, q, "autolive_mtg")
         assert _button(q, "autolive_mtg").text == "Mode: MTG1"
         assert database.get_auto_mtg1(999) is True
         _drive(ctx, q, "autolive_mtg")
         assert database.get_auto_mtg1(999) is False
-        # Owner (999 as admin): the channel button appears and toggles.
+        # Owner (999 as admin): the channel button appears.
         config_mod.ADMIN_USER_IDS = {999}
         _drive(ctx, q, "menu_autolive")
-        assert _button(q, "autolive_channel").text == "Send to Channel: OFF"
-        _drive(ctx, q, "autolive_channel")
-        assert _button(q, "autolive_channel").text == "Send to Channel: ON"
-        assert auto_live.channel_send_on(db) is True
+        assert _button(q, "autolive_channels").text == "Send to Channel: OFF"
+        # Channel picker: both channels, both OFF.
+        _drive(ctx, q, "autolive_channels")
+        assert _button(q, "sigch_pick_-100123").text == "Blue Fish: OFF"
+        assert _button(q, "sigch_pick_-100456").text == "Channel 2: OFF"
+        # Blue Fish asset picker: pick BTCUSD, Next saves + turns ON.
+        _drive(ctx, q, "sigch_pick_-100123")
+        assert _button(q, "sigch_asset_BTCUSD_otc") is not None
+        assert _button(q, "sigch_off") is None  # OFF channel: no Turn OFF
+        _drive(ctx, q, "sigch_asset_BTCUSD_otc")
+        assert "BTCUSD_otc" in ctx.user_data["sigch_picked"]
+        _drive(ctx, q, "sigch_next")
+        cfg = auto_live.get_signal_channels(db)
+        assert cfg["-100123"] == {"on": True, "assets": ["BTCUSD_otc"]}, cfg
+        assert _button(q, "sigch_pick_-100123").text == "Blue Fish: ON (1 assets)"
+        assert _button(q, "sigch_pick_-100456").text == "Channel 2: OFF"
+        # Dashboard now shows 1 ON.
+        _drive(ctx, q, "menu_autolive")
+        assert _button(q, "autolive_channels").text == "Send to Channel: 1 ON"
+        # Turn OFF keeps the saved assets.
+        _drive(ctx, q, "autolive_channels")
+        _drive(ctx, q, "sigch_pick_-100123")
+        assert _button(q, "sigch_off") is not None
+        _drive(ctx, q, "sigch_off")
+        cfg = auto_live.get_signal_channels(db)
+        assert cfg["-100123"] == {"on": False, "assets": ["BTCUSD_otc"]}, cfg
+        _drive(ctx, q, "menu_autolive")
+        assert _button(q, "autolive_channels").text == "Send to Channel: OFF"
     finally:
         config_mod.ADMIN_USER_IDS = old_admins
+        config_mod.REQUIRED_CHANNEL = old_ch1
+        config_mod.REQUIRED_CHANNEL_2 = old_ch2
+        config_mod.CHANNEL_INVITE_LINK_2 = old_inv2
+        handlers._member_cache.clear()
+        handlers._member_channel_cache.clear()
         restore()
         restore_users()
-    print("PASS j) auto live menu: MTG toggle + owner-only channel toggle")
+    print("PASS j) auto live menu: MTG toggle + owner-only channel picker + per-channel assets")
 
 
 def test_auto_live_back_cancels_pending():

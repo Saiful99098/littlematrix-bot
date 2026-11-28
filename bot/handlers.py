@@ -889,9 +889,13 @@ async def _show_autolive_menu(query, context, uid):
     kb.append([_btn(f"Mode: {'MTG1' if mtg1 else 'Non-MTG'}",
                     "autolive_mtg", icon="mtg")])
     if _is_admin(uid):
-        ch_on = auto_live.channel_send_on(db)
-        kb.append([_btn(f"Send to Channel: {'ON' if ch_on else 'OFF'}",
-                        "autolive_channel", icon="admin")])
+        try:
+            n_on, _n_total = auto_live.signal_channels_summary(db)
+        except Exception:
+            n_on = 0
+        label = (f"Send to Channel: {n_on} ON" if n_on
+                 else "Send to Channel: OFF")
+        kb.append([_btn(label, "autolive_channels", icon="admin")])
     kb.append([_btn("Turn OFF" if on else "Turn ON", "autolive_toggle",
                    icon="toggle_off" if on else "toggle_on")])
     kb.append([_btn("Back", "autolive_back", icon="back")])
@@ -900,6 +904,91 @@ async def _show_autolive_menu(query, context, uid):
         f"{status_icon} Status: {'ON' if on else 'OFF'}\n"
         f"{market_line}\n"
         f"{pe('diamond')} Signals: {done}/5",
+        reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
+
+
+async def _show_channel_picker(query, context, uid):
+    """Pick which channel(s) get Auto Live signals (the owner,
+    2026-11-28): one button per configured channel with its ON/OFF
+    state and asset count; tap one to edit which assets it gets.
+    A channel that is ON receives signals for its assets; both can
+    be ON at once and the signal goes to both."""
+    try:
+        db = _db()
+    except Exception:
+        db = None
+    try:
+        cfg = auto_live.get_signal_channels(db) if db is not None else {}
+    except Exception:
+        cfg = {}
+    kb = []
+    for ch_id, _link in config.required_channels():
+        ch_cfg = cfg.get(str(ch_id)) or {}
+        on = bool(ch_cfg.get("on"))
+        n = len(ch_cfg.get("assets") or [])
+        label = _signal_channel_label(ch_id)
+        text = f"{label}: {'ON' if on else 'OFF'}" + (f" ({n} assets)" if on else "")
+        kb.append([_btn(text, f"sigch_pick_{ch_id}",
+                        icon="toggle_on" if on else "toggle_off")])
+    kb.append([_btn("Back", "menu_autolive", icon="back")])
+    await query.edit_message_text(
+        f"{pe('bell')} Auto Live Signal — Send to Channel {pe('crown')}\n"
+        f"{DIVIDER}\n"
+        "Tap a channel to pick which assets it gets.\n"
+        "A channel that is ON receives signals for its assets.",
+        reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
+
+
+async def _show_sigch_picker(query, context):
+    """Multi-select asset picker for one signal channel (the owner,
+    2026-11-28): tap assets to toggle them, Next saves the selection
+    and turns the channel ON; Back leaves it unchanged; Turn OFF
+    (when the channel is ON) stops sending to it but keeps the
+    saved assets. Signals only exist for markets picked in Auto
+    Live, so only those are ever sent."""
+    channel_id = context.user_data.get("sigch_channel")
+    assets = _analysis_assets()
+    if not assets:
+        await query.edit_message_text(
+            f"{pe('cross')} No candles in the database yet.\n"
+            "The backfill collects the last 5 days first.",
+            reply_markup=back_keyboard(), parse_mode="HTML")
+        return
+    picked = context.user_data.get("sigch_picked") or set()
+    total_pages = max(1, (len(assets) + ASSETS_PER_PAGE - 1) // ASSETS_PER_PAGE)
+    page = max(0, min(context.user_data.get("sigch_page", 0), total_pages - 1))
+    context.user_data["sigch_page"] = page
+    chunk = assets[page * ASSETS_PER_PAGE:(page + 1) * ASSETS_PER_PAGE]
+    kb = [[_btn("SELECT ALL", "sigch_all", icon="select_all",
+               style="success")]]
+    for i in range(0, len(chunk), 2):
+        kb.append([_btn(display_asset(a), f"sigch_asset_{a}",
+                        icon="check" if a in picked else "asset")
+                   for a in chunk[i:i + 2]])
+    nav = []
+    if page > 0:
+        nav.append(_btn("Prev Page", f"sigch_page_{page - 1}", icon="back"))
+    if page < total_pages - 1:
+        nav.append(_btn("Next Page", f"sigch_page_{page + 1}", icon="next"))
+    if nav:
+        kb.append(nav)
+    try:
+        db = _db()
+        cfg = auto_live.get_signal_channels(db) if db is not None else {}
+    except Exception:
+        cfg = {}
+    ch_on = bool((cfg.get(str(channel_id)) or {}).get("on")) if channel_id else False
+    if ch_on:
+        kb.append([_btn("Turn OFF this channel", "sigch_off",
+                        icon="toggle_off")])
+    kb.append([_btn("Next", "sigch_next", icon="next")])
+    kb.append([_btn("Back", "sigch_back", icon="back")])
+    label = _signal_channel_label(channel_id) if channel_id else "Channel"
+    await query.edit_message_text(
+        f"{pe('bell')} Send to Channel — {label} {pe('chart')}\n"
+        f"{DIVIDER}\nPage {page + 1}/{total_pages}\n"
+        f"Selected: {len(picked)} — tap an asset to toggle it, then tap Next.\n"
+        "Signals only exist for markets picked in Auto Live, so only those are sent.",
         reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
 
 
@@ -1005,14 +1094,28 @@ async def get_candles_for(asset, date_str):
 # ---------------------------------------------------------------------------
 # Channel membership gate
 # ---------------------------------------------------------------------------
-_member_cache = {}  # user_id -> (unix_ts, is_member); 10-min TTL
+_member_cache = {}  # (user_id, channels_tuple) -> (unix_ts, is_member); 10-min TTL
+_member_channel_cache = {}  # (user_id, channel_id) -> (unix_ts, is_member); 10-min TTL
 
 
-def _channel_join_url():
-    invite = (config.CHANNEL_INVITE_LINK or "").strip()
+def _signal_channel_label(channel_id):
+    """Display name for a signal channel: Blue Fish first, Channel 2
+    second (the owner, 2026-11-28)."""
+    cid = str(channel_id)
+    if cid == (config.REQUIRED_CHANNEL or "").strip():
+        return "Blue Fish"
+    if cid == (config.REQUIRED_CHANNEL_2 or "").strip():
+        return "Channel 2"
+    return "Channel"
+
+
+def _channel_join_url_for(channel_id, invite_link):
+    """Join URL for one channel: its invite link wins, else
+    t.me/<channel> (for @usernames and numeric ids)."""
+    invite = (invite_link or "").strip()
     if invite:
         return invite
-    ch = (config.REQUIRED_CHANNEL or "").strip()
+    ch = (channel_id or "").strip()
     if not ch:
         return None
     if ch.startswith("https://"):
@@ -1022,41 +1125,110 @@ def _channel_join_url():
     return "https://t.me/" + ch
 
 
-async def _is_channel_member(bot, user_id, use_cache=True):
-    """True when the user may use the bot: no gate configured, or the
-    user is a member/admin/creator of REQUIRED_CHANNEL. A check that
-    itself fails (bot not admin in the channel, wrong id) fails OPEN
-    with a loud log — a config mistake must never lock out members."""
-    ch = (config.REQUIRED_CHANNEL or "").strip()
-    if not ch:
-        return True
+def _channel_join_url():
+    """Join URL for the first (Blue Fish) channel — kept for the
+    existing single-channel callers/tests."""
+    chs = config.enforced_channels()
+    if not chs:
+        return None
+    ch_id, link = chs[0]
+    return _channel_join_url_for(ch_id, link)
+
+
+def _clear_member_cache(user_id):
+    """Drop every cached gate result for one user (the "I Joined —
+    Check Again" re-check must hit Telegram, not the cache)."""
+    for key in [k for k in _member_cache if k[0] == user_id]:
+        _member_cache.pop(key, None)
+    for key in [k for k in _member_channel_cache if k[0] == user_id]:
+        _member_channel_cache.pop(key, None)
+
+
+async def _check_one_channel(bot, user_id, channel_id, use_cache=True):
+    """True when the user is a member of one channel, False when
+    definitely not, None when the check itself fails (fail open —
+    treat as member, never cached)."""
     import time as _time
     if use_cache:
-        hit = _member_cache.get(user_id)
+        hit = _member_channel_cache.get((user_id, channel_id))
         if hit and _time.time() - hit[0] < 600:
             return hit[1]
     try:
-        member = await bot.get_chat_member(chat_id=ch, user_id=user_id)
+        member = await bot.get_chat_member(chat_id=channel_id, user_id=user_id)
         ok = member.status in ("member", "administrator", "creator", "restricted")
     except Exception as exc:
         logger.warning("channel gate check failed (%s): %s — letting user through",
-                       ch, exc)
-        return True
-    _member_cache[user_id] = (_time.time(), ok)
+                       channel_id, exc)
+        return None
+    _member_channel_cache[(user_id, channel_id)] = (_time.time(), ok)
     return ok
 
 
-def _join_keyboard():
+async def _is_channel_member(bot, user_id, use_cache=True):
+    """True when the user may use the bot: no gate configured, or the
+    user is a member/admin/creator of EVERY enforced channel (the
+    owner, 2026-11-28: members must join BOTH channels). A check that
+    itself fails (bot not admin in the channel, wrong id) fails OPEN
+    with a loud log — a config mistake must never lock out members."""
+    channels = config.enforced_channels()
+    if not channels:
+        return True
+    import time as _time
+    key = (user_id, tuple(c[0] for c in channels))
+    if use_cache:
+        hit = _member_cache.get(key)
+        if hit and _time.time() - hit[0] < 600:
+            return hit[1]
+    ok = True
+    for ch_id, _link in channels:
+        res = await _check_one_channel(bot, user_id, ch_id, use_cache=use_cache)
+        if res is False:
+            ok = False
+            break
+        # res None (check error) -> fail open for that channel.
+    _member_cache[key] = (_time.time(), ok)
+    return ok
+
+
+async def _missing_channels(bot, user_id):
+    """Enforced channels the user has NOT joined (for the Join
+    buttons). A channel whose check errors is treated as joined
+    (fail open). Uses the per-channel cache, so it adds no Telegram
+    calls when the gate just ran."""
+    missing = []
+    for ch_id, link in config.enforced_channels():
+        res = await _check_one_channel(bot, user_id, ch_id, use_cache=True)
+        if res is False:
+            missing.append((ch_id, link))
+    return missing
+
+
+def _join_keyboard(missing=None):
+    """One Join button per channel the user still has to join
+    (default = all enforced channels), plus "I Joined — Check
+    Again" and Back."""
+    if missing is None:
+        missing = config.enforced_channels()
     rows = []
-    url = _channel_join_url()
-    if url:
-        rows.append([_url_btn("Join Now", url, icon="join")])
+    multi = len(config.enforced_channels()) > 1
+    for ch_id, link in missing:
+        url = _channel_join_url_for(ch_id, link)
+        if url:
+            label = (f"Join {_signal_channel_label(ch_id)}"
+                     if multi else "Join Now")
+            rows.append([_url_btn(label, url, icon="join")])
     rows.append([_btn("I Joined — Check Again", "check_member", icon="joined")])
     rows.append([_btn("Back", "menu_main", icon="back")])
     return InlineKeyboardMarkup(rows)
 
 
 def _join_gate_text():
+    chs = config.enforced_channels()
+    if len(chs) >= 2:
+        return (f"{pe('diamond')} Join both channels to use this bot {pe('fire')}\n{DIVIDER}\n\n"
+                "BLUE FISH PRIME is free for members of the Blue Fish trading community.\n"
+                "Join both channels first, then tap \"I Joined\" — the bot will welcome you "
+                "and unlock the tools.")
     return (f"{pe('diamond')} Join the channel to use this bot {pe('fire')}\n{DIVIDER}\n\n"
             "BLUE FISH PRIME is free for members of the Blue Fish trading community.\n"
             "Join the channel first, then tap \"I Joined\" — the bot will welcome you "
@@ -1150,12 +1322,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if not await _is_channel_member(context.bot, user.id):
         text = _join_gate_text()
+        missing = await _missing_channels(context.bot, user.id)
         if update.message:
-            await update.message.reply_text(text, reply_markup=_join_keyboard(),
+            await update.message.reply_text(text, reply_markup=_join_keyboard(missing),
                                             parse_mode="HTML")
         elif update.callback_query:
             await update.callback_query.edit_message_text(
-                text, reply_markup=_join_keyboard(), parse_mode="HTML")
+                text, reply_markup=_join_keyboard(missing), parse_mode="HTML")
         return
     text = (f"{pe('diamond')}{pe('lightning')} BLUE FISH PRIME — Trading Terminal {pe('sparkle')}\n"
             f"Created by LITTLE MATRIX {pe('crown')}\n"
@@ -1290,8 +1463,9 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             and not data.startswith("premium_approve_")
             and not data.startswith("premium_reject_")):
         if not await _is_channel_member(context.bot, user.id):
+            missing = await _missing_channels(context.bot, user.id)
             await query.edit_message_text(
-                _join_gate_text(), reply_markup=_join_keyboard(),
+                _join_gate_text(), reply_markup=_join_keyboard(missing),
                 parse_mode="HTML")
             return
 
@@ -1355,7 +1529,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "check_member":
-        _member_cache.pop(user.id, None)
+        _clear_member_cache(user.id)
         if await _is_channel_member(context.bot, user.id, use_cache=False):
             await query.edit_message_text(
                 f"{pe('diamond')}{pe('lightning')} Welcome to BLUE FISH PRIME! {pe('fire')}\n"
@@ -1363,10 +1537,11 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "Pick a tool below to start.",
                 reply_markup=main_keyboard(admin=_is_admin(user.id)), parse_mode="HTML")
         else:
+            missing = await _missing_channels(context.bot, user.id)
             await query.edit_message_text(
                 _join_gate_text() + "\n\nStill not a member — join the channel first, "
                 "then tap \"I Joined\" again.",
-                reply_markup=_join_keyboard(), parse_mode="HTML")
+                reply_markup=_join_keyboard(missing), parse_mode="HTML")
         return
 
     if data.startswith("premium_approve_") or data.startswith("premium_reject_"):
@@ -2090,19 +2265,119 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         database.set_auto_mtg1(user.id, not database.get_auto_mtg1(user.id))
         await _show_autolive_menu(query, context, user.id)
         return
-    if data == "autolive_channel":
-        # Send-to-channel toggle — owner only (the owner,
-        # 2026-11-28). When ON, the owner's own Auto Live signals
-        # (and their results) are also posted to his channel.
+    if data == "autolive_channels":
+        # Send-to-Channel picker — owner only (the owner, 2026-11-28):
+        # lists the configured channels with their ON/OFF state and
+        # asset counts; tap one to edit which assets it gets.
+        if not _is_admin(user.id):
+            await query.answer("Only the owner can use this.")
+            return
+        await _show_channel_picker(query, context, user.id)
+        return
+    if data.startswith("sigch_pick_"):
+        # Open one channel's asset picker, preselected with its
+        # saved assets (owner only).
+        if not _is_admin(user.id):
+            await query.answer("Only the owner can use this.")
+            return
+        channel_id = data[len("sigch_pick_"):]
+        if channel_id not in [c[0] for c in config.required_channels()]:
+            await query.answer("That channel is not configured.")
+            return
+        try:
+            db = _db()
+            cfg = auto_live.get_signal_channels(db) if db is not None else {}
+        except Exception:
+            cfg = {}
+        saved = (cfg.get(str(channel_id)) or {}).get("assets") or []
+        context.user_data["sigch_channel"] = channel_id
+        context.user_data["sigch_picked"] = set(saved)
+        context.user_data["sigch_page"] = 0
+        await _show_sigch_picker(query, context)
+        return
+    if data.startswith("sigch_asset_"):
+        # Toggle one asset in the channel's picker selection (no
+        # save yet — Next saves). Re-render the same page in place.
+        if not _is_admin(user.id):
+            await query.answer("Only the owner can use this.")
+            return
+        asset = data[len("sigch_asset_"):]
+        picked = context.user_data.get("sigch_picked") or set()
+        if asset in picked:
+            picked.discard(asset)
+        else:
+            picked.add(asset)
+        context.user_data["sigch_picked"] = picked
+        await _show_sigch_picker(query, context)
+        return
+    if data.startswith("sigch_page_"):
         if not _is_admin(user.id):
             await query.answer("Only the owner can use this.")
             return
         try:
+            page = int(data[len("sigch_page_"):])
+        except ValueError:
+            return
+        context.user_data["sigch_page"] = page
+        await _show_sigch_picker(query, context)
+        return
+    if data == "sigch_all":
+        # SELECT ALL toggles everything (all pages).
+        if not _is_admin(user.id):
+            await query.answer("Only the owner can use this.")
+            return
+        picked = context.user_data.get("sigch_picked") or set()
+        assets = _analysis_assets()
+        if len(picked) >= len(assets):
+            picked = set()
+        else:
+            picked = set(assets)
+        context.user_data["sigch_picked"] = picked
+        await _show_sigch_picker(query, context)
+        return
+    if data == "sigch_next":
+        # Save the channel's assets and turn the channel ON, then
+        # back to the channel picker.
+        if not _is_admin(user.id):
+            await query.answer("Only the owner can use this.")
+            return
+        channel_id = context.user_data.get("sigch_channel")
+        if not channel_id:
+            await _show_channel_picker(query, context, user.id)
+            return
+        picked = context.user_data.get("sigch_picked") or set()
+        try:
             db = _db()
         except Exception:
             db = None
-        auto_live.set_channel_send(db, not auto_live.channel_send_on(db))
-        await _show_autolive_menu(query, context, user.id)
+        auto_live.set_signal_channel(db, channel_id, True, sorted(picked))
+        await _show_channel_picker(query, context, user.id)
+        return
+    if data == "sigch_back":
+        # Back to the channel picker without saving.
+        if not _is_admin(user.id):
+            await query.answer("Only the owner can use this.")
+            return
+        await _show_channel_picker(query, context, user.id)
+        return
+    if data == "sigch_off":
+        # Turn the channel OFF, keeping its saved assets, then back
+        # to the channel picker.
+        if not _is_admin(user.id):
+            await query.answer("Only the owner can use this.")
+            return
+        channel_id = context.user_data.get("sigch_channel")
+        if not channel_id:
+            await _show_channel_picker(query, context, user.id)
+            return
+        try:
+            db = _db()
+            cfg = auto_live.get_signal_channels(db) if db is not None else {}
+        except Exception:
+            cfg = {}
+        saved = (cfg.get(str(channel_id)) or {}).get("assets") or []
+        auto_live.set_signal_channel(db, channel_id, False, list(saved))
+        await _show_channel_picker(query, context, user.id)
         return
     if data == "autolive_back":
         # Back to the menu from the dashboard (the owner,
@@ -3073,8 +3348,9 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Channel gate: members only (same as /start and the menu).
     if not await _is_channel_member(context.bot, user.id):
+        missing = await _missing_channels(context.bot, user.id)
         await update.message.reply_text(
-            _join_gate_text(), reply_markup=_join_keyboard(), parse_mode="HTML")
+            _join_gate_text(), reply_markup=_join_keyboard(missing), parse_mode="HTML")
         return
     # Every text message counts as activity for the Admin Dashboard's
     # 'Online' count (last_seen is touched inside get_or_create_user).

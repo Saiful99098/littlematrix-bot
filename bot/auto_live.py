@@ -42,6 +42,7 @@ logger = logging.getLogger("littlematrix.auto_live")
 _AUTO_PENDING_KEY = "auto_live_pending"
 _AUTO_HISTORY_KEY = "auto_live_history"
 _AUTO_CHANNEL_KEY = "auto_live_channel"
+_AUTO_SIGNAL_CHANNELS_KEY = "auto_live_signal_channels"
 _CHART_CANDLES = 30
 _RESULT_WAIT_MINUTES = 3  # non-MTG: drop a pending signal this old
 _RESULT_WAIT_MTG1_MINUTES = 4  # MTG1 decides a minute later
@@ -115,20 +116,143 @@ def history_count(db, uid):
     return len(entries) if isinstance(entries, list) else 0
 
 
-def channel_send_on(db):
-    """True when the owner turned ON posting his Auto Live signals
-    to his channel (the owner, 2026-11-28)."""
+def _admin_picked_assets():
+    """The owner's currently picked Auto Live markets (for the
+    migration and for the legacy toggle's default). Never raises."""
     try:
-        return db.get_state(_AUTO_CHANNEL_KEY) == "1"
+        from . import database as users_db
+    except Exception:
+        return []
+    try:
+        for aid in sorted(config.ADMIN_USER_IDS):
+            assets = users_db.get_auto_assets(aid)
+            if assets:
+                return list(assets)
+    except Exception:
+        pass
+    return []
+
+
+def get_signal_channels(db):
+    """Per-channel Auto Live send config as
+    {channel_id: {"on": bool, "assets": [asset, ...]}}.
+    Never raises. Migration (the owner, 2026-11-28): the old
+    single-channel flag "1" means channel 1 was ON — on first read
+    it is carried over, ON with the owner's currently picked Auto
+    Live markets; otherwise both channels start OFF."""
+    data = {}
+    try:
+        raw = db.get_state(_AUTO_SIGNAL_CHANNELS_KEY) if db is not None else None
+    except Exception:
+        raw = None
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            parsed = {}
+        if isinstance(parsed, dict):
+            data = {str(k): v for k, v in parsed.items()
+                    if isinstance(v, dict)}
+    ch1 = (config.REQUIRED_CHANNEL or "").strip()
+    if ch1 and ch1 not in data:
+        try:
+            old_on = db.get_state(_AUTO_CHANNEL_KEY) == "1" if db is not None else False
+        except Exception:
+            old_on = False
+        if old_on:
+            data[ch1] = {"on": True, "assets": _admin_picked_assets()}
+            try:
+                _safe_set_state(db, _AUTO_SIGNAL_CHANNELS_KEY, json.dumps(data))
+            except Exception:
+                pass
+    return data
+
+
+def set_signal_channel(db, channel_id, on, assets):
+    """Save one channel's config (on/off + asset list). Never raises."""
+    try:
+        cfg = get_signal_channels(db)
+    except Exception:
+        cfg = {}
+    cfg[str(channel_id)] = {"on": bool(on),
+                            "assets": [str(a) for a in (assets or [])]}
+    try:
+        _safe_set_state(db, _AUTO_SIGNAL_CHANNELS_KEY, json.dumps(cfg))
+    except Exception as exc:
+        logger.warning("auto live: could not save signal channel %s: %s",
+                       channel_id, exc)
+
+
+def signal_channels_for_asset(db, uid, asset):
+    """Channel ids that should receive one asset's signal/result:
+    configured channels that are ON and have this asset selected.
+    Admin-only (the owner's signals go to channels, never other
+    users'). Never raises — [] on any error."""
+    try:
+        if uid not in config.ADMIN_USER_IDS:
+            return []
+        cfg = get_signal_channels(db)
+        out = []
+        for ch_id, _link in config.required_channels():
+            ch_cfg = cfg.get(str(ch_id))
+            if not isinstance(ch_cfg, dict):
+                continue
+            if not ch_cfg.get("on"):
+                continue
+            if asset in (ch_cfg.get("assets") or []):
+                out.append(str(ch_id))
+        return out
+    except Exception:
+        return []
+
+
+def signal_channels_summary(db):
+    """(n_on, n_configured) for the owner's signal channels —
+    the dashboard's "Send to Channel: N ON / OFF" line."""
+    try:
+        cfg = get_signal_channels(db)
+    except Exception:
+        cfg = {}
+    chs = config.required_channels()
+    n_on = sum(1 for ch_id, _link in chs
+               if (cfg.get(str(ch_id)) or {}).get("on"))
+    return n_on, len(chs)
+
+
+def channel_send_on(db):
+    """Legacy single-channel toggle (channel 1): True when channel 1
+    is ON in the per-channel config (migrated from the old flag)."""
+    try:
+        cfg = get_signal_channels(db)
     except Exception:
         return False
+    ch1 = (config.REQUIRED_CHANNEL or "").strip()
+    if not ch1:
+        return False
+    return bool((cfg.get(ch1) or {}).get("on"))
 
 
 def set_channel_send(db, on):
+    """Legacy single-channel toggle (channel 1): delegate to the
+    per-channel config. Turning ON keeps any saved assets, or
+    defaults to the owner's currently picked Auto Live markets.
+    The legacy flag is kept in sync."""
+    try:
+        cfg = get_signal_channels(db)
+    except Exception:
+        cfg = {}
+    ch1 = (config.REQUIRED_CHANNEL or "").strip()
+    if not ch1:
+        return
+    cur = cfg.get(ch1) or {}
+    assets = cur.get("assets")
+    if on and not assets:
+        assets = _admin_picked_assets()
+    set_signal_channel(db, ch1, bool(on), list(assets or []))
     try:
         _safe_set_state(db, _AUTO_CHANNEL_KEY, "1" if on else "0")
-    except Exception as exc:
-        logger.warning("auto live: could not save channel setting: %s", exc)
+    except Exception:
+        pass
 
 
 def _tick_delay(now):
@@ -382,7 +506,7 @@ async def _auto_live_tick(bot, db, now_fn=None):
             logger.info("auto live: dropping result for %s — user turned OFF",
                         sig["uid"])
             continue
-        extra = _extra_chats(db, sig["uid"])
+        extra = _extra_chats_for_asset(db, sig["uid"], sig["asset"])
         try:
             await _send_result(bot, db, sig, outcome, candle, now,
                                extra_chats=extra)
@@ -482,7 +606,7 @@ async def _auto_live_tick(bot, db, now_fn=None):
         try:
             await _send_signal(bot, db, uid, asset, minute_key, direction,
                                now, mtg1=mtg1,
-                               extra_chats=_extra_chats(db, uid))
+                               extra_chats=_extra_chats_for_asset(db, uid, asset))
         except Exception as exc:
             logger.warning("auto live: signal to %s failed: %s", uid, exc)
             continue
@@ -492,19 +616,12 @@ async def _auto_live_tick(bot, db, now_fn=None):
     _save_pending(db, still_pending)
 
 
-def _extra_chats(db, uid):
-    """Extra chats for one subscriber's signals: the owner's channel,
-    but only for the owner's own signals and only when he turned the
-    channel send ON in the dashboard (the owner, 2026-11-28)."""
-    try:
-        if uid not in config.ADMIN_USER_IDS:
-            return []
-        if not channel_send_on(db):
-            return []
-        ch = (config.REQUIRED_CHANNEL or "").strip()
-        return [ch] if ch else []
-    except Exception:
-        return []
+def _extra_chats_for_asset(db, uid, asset):
+    """Extra chats for one subscriber's signal/result for one asset:
+    the owner's channels that are ON and have this asset selected
+    (the owner, 2026-11-28). Admin-only — other users' signals never
+    go to a channel. The 5-signal summary stays user-only."""
+    return signal_channels_for_asset(db, uid, asset)
 
 
 async def auto_live_loop(bot, db, sleep=asyncio.sleep, now_fn=None,

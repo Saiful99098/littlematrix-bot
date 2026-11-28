@@ -50,18 +50,24 @@ def test_channel_gate():
         # Gate on: member / admin / creator pass; left / kicked do not.
         config.REQUIRED_CHANNEL = "@BlueFishTest"
         handlers._member_cache.clear()
+        handlers._member_channel_cache.clear()
         assert asyncio.run(handlers._is_channel_member(FakeBot("member"), 1)) is True
         handlers._member_cache.clear()
+        handlers._member_channel_cache.clear()
         assert asyncio.run(handlers._is_channel_member(FakeBot("administrator"), 1)) is True
         handlers._member_cache.clear()
+        handlers._member_channel_cache.clear()
         assert asyncio.run(handlers._is_channel_member(FakeBot("left"), 1)) is False
         handlers._member_cache.clear()
+        handlers._member_channel_cache.clear()
         assert asyncio.run(handlers._is_channel_member(FakeBot("kicked"), 1)) is False
         # A check that itself fails (bot not admin) fails OPEN.
         handlers._member_cache.clear()
+        handlers._member_channel_cache.clear()
         assert asyncio.run(handlers._is_channel_member(FakeBot(fail=True), 1)) is True
         # Cache: the second call for the same user does not hit Telegram.
         handlers._member_cache.clear()
+        handlers._member_channel_cache.clear()
         bot = FakeBot("member")
         asyncio.run(handlers._is_channel_member(bot, 7))
         asyncio.run(handlers._is_channel_member(bot, 7))
@@ -71,6 +77,7 @@ def test_channel_gate():
     finally:
         config.REQUIRED_CHANNEL = old
         handlers._member_cache.clear()
+        handlers._member_channel_cache.clear()
     print("PASS 1) channel gate — off/members pass, left/kicked blocked, "
           "failed check fails open, 10-min cache")
 
