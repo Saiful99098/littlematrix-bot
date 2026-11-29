@@ -166,11 +166,24 @@ def test_fs_template_and_footer():
     assert handlers._rules_footer("REAL") == ""
     # Date format.
     assert dot_date("2026-11-27") == "27.11.2026"
-    # Line fitting: a huge list is cut by whole lines, never mid-tag.
+    # Line joining (Fix 22, the owner, 2026-11-29): a huge list is
+    # never cut — the full list is joined, no "+N more" marker, no
+    # "narrow the window" line; the caller splits it into
+    # Telegram-sized chunks with split_message().
     lines = [f"<code>USDARS-OTC,09:{i:02d} M1 PUT</code>" for i in range(200)]
-    text = handlers._fit_futures_text(head, lines, bw)
+    text = handlers._join_futures_text(head, lines, bw)
     assert text.count("<code>") == text.count("</code>"), text[-200:]
-    assert "+1" in text or "more" in text, text[-200:]
+    assert text.count("<code>USDARS-OTC,09:") == 200, text[-200:]
+    assert "+200 more" not in text and "more (" not in text, text[-200:]
+    assert "narrow the window" not in text, text[-200:]
+    assert "raise the %" not in text, text[-200:]
+    # Chunks: every line survives, no chunk is over the limit.
+    from bot.checker import split_message
+    parts = split_message(text)
+    assert len(parts) > 1, parts
+    assert all(len(p) <= 4000 for p in parts), [len(p) for p in parts]
+    assert "\n".join(parts) == text, parts
+    assert "".join(parts).count("<code>USDARS-OTC,09:") == 200, parts
     # Gaps live between the HEADER lines (the owner, 2026-11-27) —
     # the MTG line is followed by a blank line, then 1 MINUTES:.
     assert "MTG 1 STEP\n\n" in head, head

@@ -27,6 +27,13 @@ Decisions agreed with the owner (see blueprint.md):
   (2026-11-27: the FUTURES SIGNAL menu no longer applies the 7-min
   gap — per-asset or cross-asset — and instead filters by a
   user-typed win-rate % (70-100). Auto Live Signal keeps the gap.)
+- Fix 24 (the owner, 2026-11-29): the FUTURES SIGNAL menu now
+  enforces the 7-min gap again and distributes per hour
+  (round-robin: each hour's best 2-3 first, min 2-3/hour, max
+  6/hour), ranks in tiers (90%+ first, then 80-90%), and fills a
+  sparse hour with slightly lower-% signals (5-point steps down to
+  a floor of max(typed% - 20, 60%)). The DB now holds 10 days, so
+  the days picker offers 1-10 days.
 - BLACKOUT / WHITEOUT (2026-11-27): signal(T) comes from the T-1
   minute's candle on each selected day — BLACKOUT flips it, WHITEOUT
   keeps it — majority vote across days. The printed line carries NO
@@ -608,14 +615,18 @@ def format_signals_list(signals, asset=None, show_direction=True):
 
 
 def cross_asset_filter(all_signals, max_per_hour=6, max_total=12,
-                       min_win_rate=MIN_WIN_RATE, apply_gap=True):
+                       min_win_rate=MIN_WIN_RATE, apply_gap=True,
+                       min_per_hour=0, floor_win_rate=None):
     """Accuracy-first filter across many assets.
 
     all_signals: list of signal dicts with asset/hhmm/direction/win_rate
     and real 'strength' (body/range 0.0-1.0, set by
     generate_futures_signals).
-    Rules: drop win_rate < min_win_rate; rank win_rate desc, then
-    strength desc; keep a signal ONLY if it is >= 7 minutes from
+    Ranking is tiered: win rate desc, then strength desc — so 90%+
+    (Tier A) always comes before 80-90% (Tier B).
+
+    Default behaviour (min_per_hour=0, the old path): drop win_rate
+    < min_win_rate; keep a signal ONLY if it is >= 7 minutes from
     EVERY already-kept signal (any asset, not just the same minute)
     — when apply_gap is True; max 1 per same HH:MM (implied by the
     7-min gap); max max_per_hour per hour; max max_total per
@@ -623,12 +634,35 @@ def cross_asset_filter(all_signals, max_per_hour=6, max_total=12,
     so a long window (00:00-23:59) gives signals across the whole
     day instead of stopping after the first 12 (the owner,
     2026-11-29). Fewer, high-accuracy signals win.
+
+    Fix 24 (the owner, 2026-11-29) — the FUTURES SIGNAL menu passes
+    min_per_hour=3 and floor_win_rate=max(typed% - 20, 60%):
+    * Per-hour round-robin: each hour's best signals are taken
+      first, one per round, so no hour in the window is left empty
+      while candidates exist (the old global ranking clustered
+      signals in the best hours).
+    * Per-hour quota: min_per_hour (target 3, accept 2) to
+      max_per_hour (6) per hour; the 7-min gap is enforced again.
+    * Sparse-hour fill: an hour still below min_per_hour after the
+      primary pass is filled with the next-best signals in that
+      hour at a slightly lower win rate — the threshold relaxes in
+      5-point steps down to floor_win_rate. Before dropping the %,
+      the secondary filters are already relaxed: strength is only a
+      ranking key here (never a hard gate — the generator's strength
+      cascade already relaxed it step by step), and the trend check
+      is off in the FS generators. A signal is never invented: if
+      an hour has fewer than min_per_hour even at the floor, it
+      keeps what it has.
     apply_gap: True keeps the original behaviour (Auto Live Signal
-    uses the default); the FUTURES SIGNAL menu passes False — the
-    owner (2026-11-27) replaced the gap with a user-typed win-rate
-    % threshold there. The per-hour / per-segment caps stay either way.
+    uses the default); the FUTURES SIGNAL menu used to pass False
+    (the owner, 2026-11-27, replaced the gap with a user-typed
+    win-rate % threshold) — Fix 24 passes True again, so the gap
+    is enforced in FS too. The per-hour / per-segment caps stay
+    either way.
     """
-    pool = [s for s in all_signals if s.get("win_rate", 0.0) >= min_win_rate]
+    floor = (min_win_rate if floor_win_rate is None
+             else min(floor_win_rate, min_win_rate))
+    pool = [s for s in all_signals if s.get("win_rate", 0.0) >= floor]
     pool.sort(key=lambda s: (-s.get("win_rate", 0.0),
                              -s.get("strength", 0.0),
                              s["hhmm"], s["asset"]))
@@ -636,23 +670,91 @@ def cross_asset_filter(all_signals, max_per_hour=6, max_total=12,
     kept_minutes = []
     per_hour = {}
     per_2h = {}
-    for s in pool:
+
+    def _try_keep(s):
+        """Keep s if it passes the gap + caps; record it. A
+        rejected signal can never pass later (the kept set only
+        grows), so callers drop it from the pool either way."""
         mins = hhmm_to_minutes(s["hhmm"])
-        # Cross-asset gap: >= 7 minutes from every kept signal.
-        if apply_gap and any(abs(mins - k) < MIN_GAP_MINUTES for k in kept_minutes):
-            continue
+        if apply_gap and any(abs(mins - k) < MIN_GAP_MINUTES
+                             for k in kept_minutes):
+            return False
         hour = s["hhmm"][:2]
         if per_hour.get(hour, 0) >= max_per_hour:
-            continue
-        # Per-2-hour-segment cap (not a global cap): a full segment
-        # skips this signal but later segments still fill.
+            return False
         segment = mins // 120
         if per_2h.get(segment, 0) >= max_total:
-            continue
+            return False
         kept.append(s)
         kept_minutes.append(mins)
         per_hour[hour] = per_hour.get(hour, 0) + 1
         per_2h[segment] = per_2h.get(segment, 0) + 1
+        return True
+
+    def _best_in_hour(hour, min_wr, remaining):
+        """Best remaining candidate in one hour at/above min_wr, or
+        None. Scans the rank-sorted pool, so Tier A comes first."""
+        for s in remaining:
+            if s["hhmm"][:2] == hour and s.get("win_rate", 0.0) >= min_wr:
+                return s
+        return None
+
+    def _drop(s, remaining):
+        try:
+            remaining.remove(s)
+        except ValueError:
+            pass
+
+    remaining = list(pool)
+    if min_per_hour and min_per_hour > 0:
+        min_per_hour = min(min_per_hour, max_per_hour)
+        hours = sorted({s["hhmm"][:2] for s in remaining})
+        # Phase 1 — round-robin, primary threshold: one signal per
+        # hour per round, up to min_per_hour each.
+        for _round in range(min_per_hour):
+            for hour in hours:
+                if per_hour.get(hour, 0) >= min_per_hour:
+                    continue
+                s = _best_in_hour(hour, min_win_rate, remaining)
+                if s is None:
+                    continue
+                _drop(s, remaining)
+                _try_keep(s)
+        # Phase 2 — fill to max_per_hour with the next-best primary
+        # signals, globally ranked.
+        for s in list(remaining):
+            if s.get("win_rate", 0.0) < min_win_rate:
+                continue
+            _drop(s, remaining)
+            _try_keep(s)
+        # Phase 3 — sparse-hour fill: relax the threshold in
+        # 5-point steps down to the floor, per hour, until the hour
+        # reaches min_per_hour (or the floor is reached).
+        step = 0.05
+        k = 1
+        while True:
+            thr = round(min_win_rate - step * k, 2)
+            if thr < floor - 1e-9:
+                break
+            k += 1
+            for hour in hours:
+                while per_hour.get(hour, 0) < min_per_hour:
+                    s = _best_in_hour(hour, thr, remaining)
+                    if s is None:
+                        break
+                    _drop(s, remaining)
+                    if not _try_keep(s):
+                        # Gap/cap-blocked: try the next-best in
+                        # this hour at the same threshold.
+                        continue
+        kept.sort(key=lambda s: (s["hhmm"], s["asset"]))
+        return kept
+
+    # Old path (min_per_hour=0): global ranking with caps.
+    for s in pool:
+        if s.get("win_rate", 0.0) < min_win_rate:
+            continue
+        _try_keep(s)
     kept.sort(key=lambda s: (s["hhmm"], s["asset"]))
     return kept
 

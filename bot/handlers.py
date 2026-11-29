@@ -434,6 +434,22 @@ def _cancel_payouts_loop(user_id):
         entry["task"].cancel()
 
 
+# user_id -> {"task": asyncio.Task, "assets": list | None} for the
+# OTC Board's 10-second auto-refresh (the owner, 2026-11-29 — same
+# pattern as the Live Payouts board). "assets" is None in db mode
+# (re-read from the DB on every refresh, so the board grows as the
+# backfill adds assets) or the fixed open-asset list in live mode.
+_OTC_LOOP = {}
+_OTC_MAX_RUNS = 180  # 10s x 180 = ~30 min
+_OTC_INTERVAL_SECONDS = 10  # patched to ~0.05 in tests
+
+
+def _cancel_otc_loop(user_id):
+    entry = _OTC_LOOP.pop(user_id, None)
+    if entry and entry.get("task"):
+        entry["task"].cancel()
+
+
 def _cancel_ai_signal_loop(user_id):
     entry = _AI_SIGNAL_LOOP.pop(user_id, None)
     if entry and entry.get("task"):
@@ -1350,6 +1366,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
     _cancel_admin_dash(user.id)
     _cancel_payouts_loop(user.id)
+    _cancel_otc_loop(user.id)
     _cancel_ai_signal_loop(user.id)
     database.get_or_create_user(user.id, user.username or "")
     # Bot ON/OFF per tier (the owner, 2026-11-28): when the owner
@@ -1409,10 +1426,12 @@ async def _show_futures_days_question(query, context):
                _btn("2 Days", "fs_days_2", icon="days"),
                _btn("3 Days", "fs_days_3", icon="days"),
                _btn("5 Days", "fs_days_5", icon="days")],
+              [_btn("7 Days", "fs_days_7", icon="days"),
+               _btn("10 Days", "fs_days_10", icon="days")],
               [_btn("Back", "menu_main", icon="back")]]
         await query.edit_message_text(
             f"{pe('diamond')} How many days of history should shape the signals? {pe('chart')}\n"
-            "The database holds the last 5 full days (00:00-23:59 each day). "
+            "The database holds the last 10 full days (00:00-23:59 each day). "
             "Signals are built from those days at the same HH:MM.",
             reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
         return
@@ -1503,6 +1522,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # tap (they have no exempt buttons of their own — their Refresh
     # re-runs the tool, which restarts the loop itself).
     _cancel_payouts_loop(user.id)
+    _cancel_otc_loop(user.id)
     _cancel_ai_signal_loop(user.id)
     database.get_or_create_user(user.id, user.username or "")
 
@@ -1576,6 +1596,8 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _run_bot_status(query, context)
         elif spec[0] == "payouts":
             await _run_payouts(query, context, user_id=user.id)
+        elif spec[0] == "otc_board":
+            await _run_otc_board(query, context, user_id=user.id)
         return
 
     if data == "check_member":
@@ -1995,7 +2017,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _show_analysis_picker(query, context, "market")
         return
     if data == "menu_otc":
-        await _run_otc_board(query, context)
+        await _run_otc_board(query, context, user_id=user.id)
         return
     if data == "menu_payouts":
         if not _free_feature_allowed(user.id, "payouts"):
@@ -2015,6 +2037,16 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         _free_feature_use(user.id, "market_live")
         await _run_market(query, data[len("payout_"):], context)
+        return
+    if data.startswith("otc_"):
+        # An OTC Board button opens that market's Market Live detail.
+        if not _free_feature_allowed(user.id, "market_live"):
+            await query.edit_message_text(
+                _limit_text(), reply_markup=_limit_keyboard(),
+                parse_mode="HTML")
+            return
+        _free_feature_use(user.id, "market_live")
+        await _run_market(query, data[len("otc_"):], context)
         return
     if data == "menu_counter":
         await _show_analysis_picker(query, context, "counter")
@@ -2581,7 +2613,7 @@ def _futures_template_head(mode, date_dot, pct):
     in the packs, it is dropped, not kept as Unicode (premium-only
     rule): 🇧🇩 (no premium flag), 🤪 (no zany face), ➕ (no plus sign).
     Signal lines stay packed under the header (the owner, 2026-11-27)
-    — see _fit_futures_text."""
+    — see _join_futures_text."""
     return (f"{pe('diamond')}{pe('lightning')}• FUTURE SIGNALS — {_fs_mode_title(mode)} {pe('fire')}\n\n"
             f"{DIVIDER}\n\n"
             f"{pe('sparkle')}{date_dot}{pe('star')}\n\n"
@@ -2608,26 +2640,54 @@ def _rules_footer(mode):
     return ""
 
 
-def _fit_futures_text(header, lines, footer, limit=3950):
-    """Join header + signal lines + footer, dropping whole lines
-    from the end when the Telegram 4096-char cap would cut a line
-    (or a <code> tag) in half. Dropped lines are counted, never
-    silently lost. One blank line sits between BLUE FISH PRIME and
-    the first signal (the owner, 2026-11-27); signals stay packed
-    after that, one per line. The gaps live between the HEADER
-    lines, not between signals (see _futures_template_head)."""
+def _join_futures_text(header, lines, footer):
+    """Join header + signal lines + footer (the owner, 2026-11-29):
+    the FULL list is always shown — no line is ever dropped and
+    there is no '+N more' marker. The caller splits the result
+    into Telegram-sized chunks with split_message() (see
+    _run_futures / the custom-time text flow). One blank line sits
+    between BLUE FISH PRIME and the first signal (the owner,
+    2026-11-27); signals stay packed after that, one per line. The
+    gaps live between the HEADER lines, not between signals (see
+    _futures_template_head)."""
     body = header
-    kept = 0
-    for ln in lines:
-        sep = "\n\n" if kept == 0 else "\n"
-        if len(body) + len(sep) + len(ln) + len(footer) > limit:
-            break
-        body += sep + ln
-        kept += 1
-    dropped = len(lines) - kept
-    if dropped:
-        body += f"\n… +{dropped} more (narrow the window or raise the %)"
+    for i, ln in enumerate(lines):
+        body += ("\n\n" if i == 0 else "\n") + ln
     return body + footer
+
+
+def _fs_chunk_mode(text):
+    """parse_mode for an FS result chunk: 'HTML' when it carries any
+    tag (<tg-emoji> or <code>), else plain. Middle chunks are only
+    <code> lines, so _html_mode (tg-emoji only) would send them
+    plain and the tags would show as literal text."""
+    return "HTML" if "<" in (text or "") else None
+
+
+async def _send_futures_chunks(editor, chat_id, context, texts, first_markup):
+    """Send an FS result's chunks: edit the tapped / working message
+    with the first chunk (which carries the header + Refresh), then
+    send the remaining chunks as their own messages (each carries
+    only packed signal lines, the last one the footer). `editor` is
+    the bound edit method of the first message
+    (query.edit_message_text / working.edit_text). Returns nothing;
+    never raises (a failed extra chunk must not hide the first
+    one)."""
+    first = texts[0] if texts else ""
+    try:
+        await editor(first, reply_markup=first_markup,
+                     parse_mode=_fs_chunk_mode(first))
+    except Exception:
+        return
+    if chat_id is None:
+        return
+    for part in texts[1:]:
+        try:
+            await context.bot.send_message(
+                chat_id=chat_id, text=part,
+                parse_mode=_fs_chunk_mode(part))
+        except Exception:
+            pass
 
 
 async def _compute_futures_text_db(context, start, end):
@@ -2637,13 +2697,15 @@ async def _compute_futures_text_db(context, start, end):
     from the DB (backfill + batch collector). Single asset:
     majority vote over the last N completed days with data.
     SELECT ALL: the same for every asset in the DB for this mode,
-    then the cross-asset filter (win rate + strength, max 6/hour,
-    max 12 total — NO 7-min gap; the owner replaced it with the
-    user-typed % threshold, 2026-11-27). Blackout/whiteout use the
-    T-1 engine (see signal_engine.generate_prev_minute_signals) and
-    print WITHOUT a direction. The result follows the owner's
-    template exactly: no Assets/Dates/Days line, no Time/Source
-    line, no Signals-count line, no disclaimer, no Generated line."""
+    then the cross-asset filter — Fix 24 (the owner, 2026-11-29):
+    per-hour round-robin (each hour's best 2-3 first, min 2-3/hour,
+    max 6/hour), tiered ranking (90%+ first), 7-min gap enforced,
+    sparse hours filled with slightly lower-% signals down to
+    max(typed% - 20, 60%). Blackout/whiteout use the T-1 engine
+    (see signal_engine.generate_prev_minute_signals) and print
+    WITHOUT a direction. The result follows the owner's template
+    exactly: no Assets/Dates/Days line, no Time/Source line, no
+    Signals-count line, no disclaimer, no Generated line."""
     asset = context.user_data.get("fs_asset", "USDMXN_otc")
     if isinstance(asset, list) and len(asset) == 1:
         # One picked asset behaves exactly like the old single pick
@@ -2660,16 +2722,26 @@ async def _compute_futures_text_db(context, start, end):
     bw_mode = {"BLACKOUT FS": "BLACKOUT",
                "WHITEOUT FS": "WHITEOUT"}.get(mode)
 
-    def _gen(a, dates):
+    # Fix 24 (the owner, 2026-11-29): the multi-asset path
+    # generates down to a floor (typed% - 20, at least 60%) so the
+    # cross-asset filter can fill a sparse hour with slightly
+    # lower-% signals; the single-asset path keeps the typed %
+    # (wr defaults to min_wr).
+    floor_wr = max(pct - 20, 60) / 100.0
+
+    def _gen(a, dates, wr=None):
+        if wr is None:
+            wr = min_wr
         if is_bw:
             return generate_prev_minute_signals_from_db(
-                db, a, dates, start, end, mode=bw_mode, min_win_rate=min_wr)
+                db, a, dates, start, end, mode=bw_mode, min_win_rate=wr)
         return generate_futures_signals_from_db(
-            db, a, dates, start, end, min_win_rate=min_wr, apply_gap=False)
+            db, a, dates, start, end, min_win_rate=wr, apply_gap=False)
 
     # Multi-asset selection: a list of assets, or "ALL" for every asset
-    # in this mode. Both go through the cross-asset filter (win rate +
-    # strength, max 6/hour, max 12 total — no gap).
+    # in this mode. Both go through the cross-asset filter (Fix 24:
+    # per-hour round-robin, tiered ranking, 7-min gap, sparse-hour
+    # fill down to the floor).
     if isinstance(asset, list) or asset == "ALL":
         if asset == "ALL":
             db_assets = _filter_assets_by_mode(db.get_assets(), mode)
@@ -2688,15 +2760,20 @@ async def _compute_futures_text_db(context, start, end):
         dates = completed[-days:]
         all_signals = []
         for a in db_assets:
-            all_signals.extend(_gen(a, dates))
+            all_signals.extend(_gen(a, dates, floor_wr))
         if not all_signals:
             return (f"{pe('cross')} No signals found after the filter.\n"
                     "Try another window, or wait for the next collection run.")
+        # Fix 24 (the owner, 2026-11-29): per-hour round-robin
+        # (each hour's best 2-3 first, min 2-3/hour, max 6/hour),
+        # tiered ranking (90%+ first), 7-min gap enforced, sparse
+        # hours filled down to the floor.
         kept = cross_asset_filter(all_signals, min_win_rate=min_wr,
-                                  apply_gap=False)
+                                  apply_gap=True, min_per_hour=3,
+                                  floor_win_rate=floor_wr)
         lines = [f"<code>{ln}</code>" for ln in
                  format_signals_list(kept, show_direction=not is_bw)]
-        return _fit_futures_text(
+        return _join_futures_text(
             _futures_template_head(mode, date_dot, pct), lines,
             _rules_footer(mode))
 
@@ -2722,7 +2799,7 @@ async def _compute_futures_text_db(context, start, end):
             except Exception:
                 pass
         return f"{pe('cross')} No signals found after the filter." + diag_text
-    return _fit_futures_text(
+    return _join_futures_text(
         _futures_template_head(mode, date_dot, pct), lines,
         _rules_footer(mode))
 
@@ -2745,6 +2822,9 @@ async def _compute_futures_text(context, start, end):
     mode = context.user_data.get("fs_mode", "OTC FS")
     pct = context.user_data.get("fs_pct", 70)
     min_wr = pct / 100.0
+    # Fix 24 (the owner, 2026-11-29): the sparse-hour fill floor —
+    # typed% - 20, at least 60%.
+    floor_wr = max(pct - 20, 60) / 100.0
     eff_date = _effective_date()
     date_dot = dot_date(_today_date_str())
     is_bw = mode in ("BLACKOUT FS", "WHITEOUT FS")
@@ -2754,16 +2834,19 @@ async def _compute_futures_text(context, start, end):
     if config.DATA_MODE == "db":
         return await _compute_futures_text_db(context, start, end)
 
-    def _gen_one(a, day_cs):
+    def _gen_one(a, day_cs, wr=None):
+        if wr is None:
+            wr = min_wr
         if is_bw:
             return generate_prev_minute_signals(
-                [day_cs], a, start, end, mode=bw_mode, min_win_rate=min_wr)
+                [day_cs], a, start, end, mode=bw_mode, min_win_rate=wr)
         return generate_futures_signals(
-            [day_cs], a, start, end, min_win_rate=min_wr, apply_gap=False)
+            [day_cs], a, start, end, min_win_rate=wr, apply_gap=False)
 
     # SELECT ALL: fetch the open assets for this mode (live), 3-at-a-time,
-    # then the cross-asset filter (win rate + real strength, max 6/hour,
-    # max 12 total — no gap). Without a live login only USDMXN is shown.
+    # then the cross-asset filter — Fix 24 (the owner, 2026-11-29):
+    # per-hour round-robin, tiered ranking, 7-min gap, sparse-hour
+    # fill down to the floor. Without a live login only USDMXN is shown.
     # A list (multi-asset selection) takes the same path, restricted
     # to the picked assets.
     if asset == "ALL" or isinstance(asset, list):
@@ -2793,7 +2876,9 @@ async def _compute_futures_text(context, start, end):
                 # Real strength (body/range) is set inside
                 # generate_futures_signals — do NOT overwrite it with
                 # win_rate (for 1-day signals win_rate is always 1.0).
-                return _gen_one(a, day_cs)
+                # Fix 24: generate down to the floor so the filter
+                # can fill a sparse hour with lower-% signals.
+                return _gen_one(a, day_cs, floor_wr)
             try:
                 results = await quotex_client.fetch_batch_3_at_a_time_async(assets, _one)
             except quotex_client.QuotexRateLimited as exc:
@@ -2805,10 +2890,11 @@ async def _compute_futures_text(context, start, end):
                 return (f"{pe('cross')} No data found for any asset.\n{detail}\n"
                         "Check the Quotex login / 429 and try again.")
             kept = cross_asset_filter(all_signals, min_win_rate=min_wr,
-                                      apply_gap=False)
+                                      apply_gap=True, min_per_hour=3,
+                                      floor_win_rate=floor_wr)
             lines = [f"<code>{ln}</code>" for ln in
                      format_signals_list(kept, show_direction=not is_bw)]
-            return _fit_futures_text(
+            return _join_futures_text(
                 _futures_template_head(mode, date_dot, pct), lines,
                 _rules_footer(mode))
     candles, source = await get_candles_for(asset, eff_date)
@@ -2839,7 +2925,7 @@ async def _compute_futures_text(context, start, end):
             except Exception:
                 pass
         return f"{pe('cross')} No signals found after the filter." + diag_text
-    return _fit_futures_text(
+    return _join_futures_text(
         _futures_template_head(mode, date_dot, pct), lines,
         _rules_footer(mode))
 
@@ -2873,8 +2959,14 @@ async def _run_futures(query, context, start, end, animate=True):
         except Exception:
             pass  # progress edits are cosmetic; never block the result
     text = await _compute_futures_text(context, start, end)
-    await query.edit_message_text(text, reply_markup=_refresh_keyboard(),
-                                  parse_mode=_html_mode(text))
+    # Fix 22 (the owner, 2026-11-29): the full list is always
+    # shown — split it across as many messages as it takes, never
+    # cut with "+N more".
+    parts = split_message(text)
+    chat_id = (getattr(query.message, "chat_id", None)
+               if query.message else None)
+    await _send_futures_chunks(query.edit_message_text, chat_id,
+                               context, parts, _refresh_keyboard())
     _store_result_spec(context, query,
                        ("fs", asset, days, mode, pct, start, end))
 
@@ -2995,10 +3087,13 @@ async def _run_payouts(query, context=None, user_id=None):
             _PAYOUTS_LOOP[user_id] = {"task": task}
 
 
-def _live_price(asset):
+def _live_price(asset, today_only=False):
     """Live price for one asset: the forming candle's close from
     live_ticks when the stream published one, else the last stored
-    candle's close. Returns the price or None. Never raises."""
+    candle's close. Returns the price or None. Never raises.
+    today_only (the OTC Board, the owner, 2026-11-29): the fallback
+    is today's last stored candle only — an asset with no candles
+    today shows a dash, never a stale price from an older day."""
     try:
         raw = _db().get_state("live_ticks")
         if raw:
@@ -3008,6 +3103,16 @@ def _live_price(asset):
                 return float(tick["close"])
     except Exception:
         pass
+    if today_only:
+        try:
+            candles = _db().get_candles(asset, _today_date_str())
+            if candles:
+                last = normalize_candle(candles[-1])
+                if last.get("close") is not None:
+                    return float(last["close"])
+        except Exception:
+            pass
+        return None
     try:
         last = _db().last_candle(asset)
         if last and last.get("close") is not None:
@@ -3082,6 +3187,78 @@ async def _payouts_loop(bot, chat_id, message_id, user_id):
         entry = _PAYOUTS_LOOP.get(user_id)
         if entry and entry.get("task") is asyncio.current_task():
             _PAYOUTS_LOOP.pop(user_id, None)
+
+
+def _otc_board(assets=None):
+    """(text, markup, has_rows) for the OTC Board: every OTC asset
+    as a button showing its LIVE PRICE + 1M payout % (the owner,
+    2026-11-29 — same design as the Live Payouts board). `assets`
+    is None in db mode (the OTC assets come from the candle
+    database) or the open-asset list in live mode. An asset with no
+    candles today or no payout shows a dash for the missing value,
+    never a crash. The text carries an Updated clock so the
+    10-second auto-refresh never hits 'Message is not modified'."""
+    if assets is None:
+        try:
+            assets = [a for a in _db().get_assets() if _is_otc(a)]
+        except Exception:
+            assets = []
+    if not assets:
+        return None, None, False
+    try:
+        payouts = {a: p for a, p, _o, _u in _db().get_payouts()}
+    except Exception:
+        payouts = {}
+    now = datetime.now(candles_db.DHAKA).strftime("%H:%M:%S")
+    text = (f"{pe('chart')}{pe('diamond')} OTC Board — {len(assets)} assets {pe('green')}\n{DIVIDER}\n"
+            "Tap a market to see its live detail.\n\n"
+            f"Updated: {now} (Dhaka, auto-refreshes every 10 seconds)")
+    kb = []
+    for i in range(0, len(assets), 2):
+        row = []
+        for a in assets[i:i + 2]:
+            price = _live_price(a, today_only=True)
+            price_txt = _fmt_price(price) if price is not None else "—"
+            p = payouts.get(a)
+            pct_txt = f"{p:.0f}%" if p is not None else "—"
+            label = f"{display_asset(a)} {price_txt} {pct_txt}"
+            row.append(_btn(label, f"otc_{a}", icon="money"))
+        kb.append(row)
+    kb.append([_btn("Refresh", "refresh", icon="refresh")])
+    kb.append([_btn("Back to Menu", "menu_main", icon="back")])
+    return text, InlineKeyboardMarkup(kb), True
+
+
+async def _otc_loop(bot, chat_id, message_id, user_id):
+    """Re-render the OTC Board every 10s in place (the owner,
+    2026-11-29). Stops on any edit error, when the assets
+    disappear, or when the user navigates away (the entry is
+    cancelled, so the task ends)."""
+    try:
+        for _ in range(_OTC_MAX_RUNS):
+            await asyncio.sleep(_OTC_INTERVAL_SECONDS)
+            entry = _OTC_LOOP.get(user_id)
+            if not entry or entry.get("task") is not asyncio.current_task():
+                return
+            try:
+                text, markup, has_rows = _otc_board(entry.get("assets"))
+            except Exception:
+                return
+            if not has_rows:
+                return
+            try:
+                await bot.edit_message_text(
+                    chat_id=chat_id, message_id=message_id,
+                    text=text, reply_markup=markup, parse_mode="HTML")
+            except Exception as exc:
+                logger.info("otc board refresh stopped: %s", exc)
+                return
+    except asyncio.CancelledError:
+        pass
+    finally:
+        entry = _OTC_LOOP.get(user_id)
+        if entry and entry.get("task") is asyncio.current_task():
+            _OTC_LOOP.pop(user_id, None)
 
 
 async def _run_news(query):
@@ -3165,17 +3342,35 @@ async def _run_bot_status(query, context=None):
         _store_result_spec(context, query, ("botstatus",))
 
 
-async def _run_otc_board(query, context):
-    """OTC Board: live open assets when available, else the 6 sample names."""
-    # db mode: assets come from the candle database, no Quotex login.
-    if config.DATA_MODE == "db":
-        db_assets = [a for a in _db().get_assets() if _is_otc(a)]
-        if db_assets:
-            shown = ", ".join(display_asset(a) for a in db_assets)
-            text = (f"{pe('chart')}{pe('diamond')} OTC Board — {len(db_assets)} assets in database {pe('green')}\n{DIVIDER}\n{shown}")
-            await query.edit_message_text(text, reply_markup=back_keyboard(), parse_mode="HTML")
-            return
+async def _run_otc_board(query, context, user_id=None):
+    """OTC Board: every OTC asset as a button with live price +
+    payout % (the owner, 2026-11-29 — same design as the Live
+    Payouts board). DB mode: assets come from the candle database,
+    no Quotex login. Live mode: the open assets from Quotex. The
+    board auto-refreshes every 10 seconds while the user is on it
+    and stops the moment they navigate away."""
     assets = None
+    if config.DATA_MODE == "db":
+        text, markup, has_rows = _otc_board()
+        if not has_rows:
+            await query.edit_message_text(
+                f"{pe('chart')}{pe('diamond')} OTC Board {pe('green')}\n{DIVIDER}\n"
+                "No OTC assets in the database yet — the backfill is still running.",
+                reply_markup=back_keyboard(), parse_mode="HTML")
+            return
+        await query.edit_message_text(text, reply_markup=markup, parse_mode="HTML")
+        if context is not None:
+            _store_result_spec(context, query, ("otc_board",))
+        if (user_id is not None and context is not None
+                and query.message is not None):
+            chat_id = getattr(query.message, "chat_id", None)
+            if chat_id is not None:
+                _cancel_otc_loop(user_id)
+                task = asyncio.create_task(_otc_loop(
+                    context.bot, chat_id, query.message.message_id,
+                    user_id))
+                _OTC_LOOP[user_id] = {"task": task, "assets": None}
+        return
     if config.DATA_MODE == "live" and config.has_quotex_login():
         try:
             await query.edit_message_text(
@@ -3191,14 +3386,25 @@ async def _run_otc_board(query, context):
         except Exception:
             assets = None
     if assets:
-        shown = ", ".join(display_asset(a) for a in assets)
-        text = (f"{pe('chart')}{pe('diamond')} OTC Board — {len(assets)} open assets {pe('green')}\n{DIVIDER}\n{shown}")
+        text, markup, has_rows = _otc_board(assets)
+        await query.edit_message_text(text, reply_markup=markup, parse_mode="HTML")
+        if context is not None:
+            _store_result_spec(context, query, ("otc_board",))
+        if (has_rows and user_id is not None and context is not None
+                and query.message is not None):
+            chat_id = getattr(query.message, "chat_id", None)
+            if chat_id is not None:
+                _cancel_otc_loop(user_id)
+                task = asyncio.create_task(_otc_loop(
+                    context.bot, chat_id, query.message.message_id,
+                    user_id))
+                _OTC_LOOP[user_id] = {"task": task, "assets": assets}
     else:
         text = (f"{pe('chart')}{pe('diamond')} OTC Board\n"
                 "OTC assets: USDMXN-OTC, EURUSD-OTC, GBPUSD-OTC, "
                 "USDPKR-OTC, AUDCAD-OTC, EURJPY-OTC\n"
                 "Live mode shows every open asset from Quotex.")
-    await query.edit_message_text(text, reply_markup=back_keyboard(), parse_mode="HTML")
+        await query.edit_message_text(text, reply_markup=back_keyboard(), parse_mode="HTML")
 
 
 def _normalize_assets_arg(assets):
@@ -3690,6 +3896,7 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # goes for the Live Payouts and AI Signal refresh loops.
     _cancel_admin_dash(user.id)
     _cancel_payouts_loop(user.id)
+    _cancel_otc_loop(user.id)
     _cancel_ai_signal_loop(user.id)
 
     # Channel gate: members only (same as /start and the menu).
@@ -3853,8 +4060,11 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
         result = await _compute_futures_text(context, start, end)
-        await working.edit_text(result, reply_markup=_refresh_keyboard(),
-                                parse_mode=_html_mode(result))
+        # Fix 22 (the owner, 2026-11-29): the full list is always
+        # shown — split it across as many messages as it takes.
+        parts = split_message(result)
+        await _send_futures_chunks(working.edit_text, working.chat_id,
+                                   context, parts, _refresh_keyboard())
         _store_result_spec(context, working.message_id,
                            ("fs", context.user_data.get("fs_asset", "USDMXN_otc"),
                             context.user_data.get("fs_days", 1),
