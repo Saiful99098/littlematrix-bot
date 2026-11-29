@@ -47,13 +47,16 @@ def _cross_mark(draw, cx, y, size, color):
 
 
 def draw_candles_png(candles, highlight_idx=None, mark=None,
-                     title=None, width=720, height=420):
+                     title=None, width=720, height=420, marks=None):
     """Draw `candles` (a list of normalized candle dicts) as a PNG.
 
     `highlight_idx` marks one candle (the signal candle); `mark` is
     "win" (a green tick above it) or "loss" (a red cross above it).
-    Returns the PNG as bytes. Raises ValueError when there are no
-    candles to draw."""
+    `marks` is an optional {candle_index: "win"/"loss"} map — a
+    small tick (win) or cross (loss) above EVERY marked candle
+    (Candle Scan marks each candle by its direction, the owner
+    2026-11-29). Returns the PNG as bytes. Raises ValueError when
+    there are no candles to draw."""
     from PIL import Image, ImageDraw
 
     rows = list(candles or [])
@@ -108,6 +111,14 @@ def draw_candles_png(candles, highlight_idx=None, mark=None,
                 _check_mark(draw, cx, my, 9, GREEN)
             elif mark == "loss":
                 _cross_mark(draw, cx, my, 9, RED)
+        elif marks and i in marks:
+            # Per-candle mark (Candle Scan): a small tick for an up
+            # candle, a small cross for a down candle.
+            my = int(y_of(h)) - 14
+            if marks[i] == "win":
+                _check_mark(draw, cx, my, 6, GREEN)
+            elif marks[i] == "loss":
+                _cross_mark(draw, cx, my, 6, RED)
     # Time labels: first, middle, last.
     for i in (0, n // 2, n - 1):
         hhmm = rows[i].get("hhmm", "")
@@ -120,6 +131,139 @@ def draw_candles_png(candles, highlight_idx=None, mark=None,
     last = rows[-1]
     draw.text((right + 6, bottom - 6), _fmt_price(last["close"]),
               fill=GREEN if last["close"] >= last["open"] else RED)
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    return out.getvalue()
+
+
+EMA9_COLOR = (96, 165, 250)    # blue
+EMA21_COLOR = (251, 191, 36)   # amber
+RSI_COLOR = (192, 132, 252)    # purple
+
+
+def _rsi_series(closes, period=14):
+    """RSI(period) value at each candle (None until enough closes).
+    Uses the engine's rsi() helper on the closes so far."""
+    from .signal_engine import rsi
+    out = []
+    for i in range(len(closes)):
+        if i + 1 < period + 1:
+            out.append(None)
+        else:
+            out.append(rsi(closes[:i + 1], period))
+    return out
+
+
+def draw_trend_png(candles, title=None, width=720, height=520):
+    """Candlestick chart WITH EMA 9/21 overlay and an RSI(14) panel
+    (Trend Scan, the owner 2026-11-29 — the VIEWER's chart stays
+    clean by his choice, but the BOT's Trend Scan chart shows EMA
+    and RSI here). Candles on top, RSI panel at the bottom.
+    Returns the PNG as bytes. Raises ValueError when there are no
+    candles to draw."""
+    from PIL import Image, ImageDraw
+    from .signal_engine import ema
+
+    rows = list(candles or [])
+    if not rows:
+        raise ValueError("no candles to draw")
+    img = Image.new("RGB", (width, height), BG)
+    draw = ImageDraw.Draw(img)
+    # Layout: candle area on top, RSI panel at the bottom.
+    rsi_top = height - 120
+    rsi_bottom = height - 30
+    top = 34 if title else 10
+    bottom = rsi_top - 12
+    left = 8
+    right = width - 74  # room for price labels
+    lo = min(c["low"] for c in rows)
+    hi = max(c["high"] for c in rows)
+    if hi <= lo:
+        hi = lo + 1
+    pad = (hi - lo) * 0.08 or 1
+    lo -= pad
+    hi += pad
+
+    def y_of(price):
+        return top + (hi - price) / (hi - lo) * (bottom - top)
+
+    # Horizontal gridlines + price labels.
+    for i in range(5):
+        price = lo + (hi - lo) * i / 4
+        y = int(y_of(price))
+        draw.line([(left, y), (right, y)], fill=GRID, width=1)
+        draw.text((right + 6, y - 6), _fmt_price(price), fill=MUTED)
+    if title:
+        draw.text((left, 8), title, fill=TEXT)
+    # Candlesticks.
+    n = len(rows)
+    slot = (right - left) / n
+    body_w = max(2, int(slot * 0.7))
+    for i, c in enumerate(rows):
+        cx = int(left + slot * (i + 0.5))
+        o, h, l, cl = c["open"], c["high"], c["low"], c["close"]
+        color = GREEN if cl > o else (RED if cl < o else AMBER)
+        draw.line([(cx, int(y_of(h))), (cx, int(y_of(l)))],
+                  fill=WICK, width=1)
+        y_o, y_c = int(y_of(o)), int(y_of(cl))
+        if y_o == y_c:
+            draw.line([(cx - body_w // 2, y_o), (cx + body_w // 2, y_o)],
+                      fill=color, width=2)
+        else:
+            draw.rectangle([cx - body_w // 2, min(y_o, y_c),
+                            cx + body_w // 2, max(y_o, y_c)],
+                           fill=color)
+    # EMA 9/21 overlay (drawn once both have converged, from the
+    # 21st candle — the seed region before that would mislead).
+    closes = [c["close"] for c in rows]
+    if n >= 21:
+        e9 = ema(closes, 9)
+        e21 = ema(closes, 21)
+        for series, color in ((e9, EMA9_COLOR), (e21, EMA21_COLOR)):
+            pts = []
+            for i in range(20, n):
+                cx = int(left + slot * (i + 0.5))
+                pts.append((cx, int(y_of(series[i]))))
+            if len(pts) >= 2:
+                draw.line(pts, fill=color, width=2)
+        draw.text((right - 118, 8), "EMA9", fill=EMA9_COLOR)
+        draw.text((right - 62, 8), "EMA21", fill=EMA21_COLOR)
+    # Time labels: first, middle, last.
+    for i in (0, n // 2, n - 1):
+        hhmm = rows[i].get("hhmm", "")
+        if not hhmm:
+            continue
+        cx = int(left + slot * (i + 0.5))
+        draw.text((max(left, min(cx - 14, right - 30)), rsi_top - 22),
+                  hhmm, fill=MUTED)
+    # Last close price, bottom-right of the candle area.
+    last = rows[-1]
+    draw.text((right + 6, bottom - 6), _fmt_price(last["close"]),
+              fill=GREEN if last["close"] >= last["open"] else RED)
+    # RSI(14) panel.
+    draw.rectangle([left, rsi_top, right, rsi_bottom], outline=GRID)
+    draw.text((left, rsi_top - 12), "RSI(14)", fill=MUTED)
+
+    def rsi_y(v):
+        return rsi_top + (100 - v) / 100.0 * (rsi_bottom - rsi_top)
+
+    for level, label in ((70, "70"), (50, "50"), (30, "30")):
+        y = int(rsi_y(level))
+        draw.line([(left, y), (right, y)], fill=GRID, width=1)
+        draw.text((right + 6, y - 6), label, fill=MUTED)
+    rsi_vals = _rsi_series(closes)
+    pts = []
+    for i, v in enumerate(rsi_vals):
+        if v is None:
+            continue
+        cx = int(left + slot * (i + 0.5))
+        pts.append((cx, int(rsi_y(v))))
+    if len(pts) >= 2:
+        draw.line(pts, fill=RSI_COLOR, width=2)
+    cur = rsi_vals[-1] if rsi_vals else None
+    if cur is not None:
+        draw.text((right + 6, rsi_bottom - 6), f"{cur:.1f}",
+                  fill=RSI_COLOR)
     out = io.BytesIO()
     img.save(out, format="PNG")
     return out.getvalue()

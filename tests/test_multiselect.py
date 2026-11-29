@@ -500,11 +500,15 @@ def test_backtest_manual_inputs():
         assert "not valid" in upd.message.texts[-1], upd.message.texts[-1]
         upd = _send_text(ctx, "09:00 10:59")
         assert "how many days" in upd.message.texts[-1], upd.message.texts[-1]
-        # Pick 1 training day -> the backtest runs for 2026-11-21,
-        # built from 2026-11-20.
+        # Pick 1 training day -> the MTG1/Non-MTG choice (the owner,
+        # 2026-11-29) -> tap Non-MTG and the backtest runs for
+        # 2026-11-21, built from 2026-11-20.
         q2 = FakeQuery("backtest_days_1")
         _drive(ctx, q2, "backtest_days_1")
-        result = q2.texts[-1]
+        assert "MTG1 or Non-MTG" in q2.texts[-1], q2.texts[-1]
+        q3 = FakeQuery("backtest_nonmtg")
+        _drive(ctx, q3, "backtest_nonmtg")
+        result = q3.texts[-1]
         assert "BACKTEST LAB" in result, result
         assert "BTCUSD-OTC" in result, result
         assert "2026-11-21" in result, result
@@ -714,7 +718,10 @@ def test_payouts_as_buttons():
         text = q.texts[-1]
         # No dead list: the payouts are buttons with the % on them.
         assert "BTCUSD-OTC: 95%" not in text, text
-        assert "Updated: 2026-11-26 11:48:34" in text, text
+        # The board carries a live clock (the owner, 2026-11-29):
+        # the current Dhaka time + the 10-second auto-refresh note.
+        assert "Updated:" in text, text
+        assert "auto-refreshes every 10 seconds" in text, text
         btc = _button(q, "payout_BTCUSD_otc")
         eth = _button(q, "payout_ETHUSD_otc")
         assert btc is not None and eth is not None, q.texts[-1]

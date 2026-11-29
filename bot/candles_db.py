@@ -397,6 +397,19 @@ class CandleDB:
             dates.add(_dhaka_str_from_utc_iso(iso)[:10])
         return sorted(dates)
 
+    def has_date(self, date_str):
+        """True when ANY candle exists on one FULL Dhaka date.
+        A single range probe (LIMIT 1) — NOT the full-table scan
+        get_dates() does. The CHECKER date step used get_dates()
+        (no asset) and fetched every candle's timestamp (~1M rows)
+        just to answer "does this date exist", which is why the
+        next prompt took so long to appear (the owner, 2026-11-29)."""
+        start, end = dhaka_date_range_utc(date_str)
+        cur = self._execute(
+            "SELECT 1 FROM candles WHERE ts >= ? AND ts < ? LIMIT 1",
+            (utc_iso(start), utc_iso(end)))
+        return cur.fetchone() is not None
+
     def count_total(self):
         cur = self._execute("SELECT COUNT(*) FROM candles")
         return cur.fetchone()[0]

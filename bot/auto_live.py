@@ -11,7 +11,9 @@ the winning candle (profit) or a cross (loss). In MTG1 mode a
 direct M1 win is sent at once; only a lost M1 waits for the next
 minute, and a MTG1 win carries the dot (check + dot), exactly like
 the CHECKER. Every 5 completed signals the bot sends the user a
-5-signal summary. When the user presses Back from the dashboard to
+5-signal summary — and every 5 completed signals sent to a channel,
+that channel gets its own 5-signal summary too (the owner,
+2026-11-29), tracked per channel independently. When the user presses Back from the dashboard to
 the menu, pending results are cancelled (they are no longer sent).
 Turning Auto Live OFF cancels pending results too. The owner can
 also post his own signals to his channel from the dashboard.
@@ -41,6 +43,7 @@ logger = logging.getLogger("littlematrix.auto_live")
 
 _AUTO_PENDING_KEY = "auto_live_pending"
 _AUTO_HISTORY_KEY = "auto_live_history"
+_AUTO_CHANNEL_HISTORY_KEY = "auto_live_channel_history"
 _AUTO_CHANNEL_KEY = "auto_live_channel"
 _AUTO_SIGNAL_CHANNELS_KEY = "auto_live_signal_channels"
 _CHART_CANDLES = 30
@@ -113,6 +116,38 @@ def history_count(db, uid):
     """Completed signals a user has banked toward their next
     5-signal summary (0-4)."""
     entries = _load_history(db).get(str(uid)) or []
+    return len(entries) if isinstance(entries, list) else 0
+
+
+def _load_channel_history(db):
+    """Completed-signal history per channel as {channel_id:
+    [entries]} — the same entry shape as the per-user history.
+    A channel's own 5-signal summary fires at 5 (the owner,
+    2026-11-29)."""
+    try:
+        raw = db.get_state(_AUTO_CHANNEL_HISTORY_KEY)
+    except Exception:
+        return {}
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_channel_history(db, history):
+    try:
+        _safe_set_state(db, _AUTO_CHANNEL_HISTORY_KEY, json.dumps(history))
+    except Exception as exc:
+        logger.warning("auto live: could not save channel history: %s", exc)
+
+
+def channel_history_count(db, channel_id):
+    """Completed signals a channel has banked toward its next
+    5-signal summary (0-4)."""
+    entries = _load_channel_history(db).get(str(channel_id)) or []
     return len(entries) if isinstance(entries, list) else 0
 
 
@@ -452,13 +487,16 @@ def _summary_text(entries):
         + f"\n\n{pe('crown')} Accuracy: {acc}")
 
 
-async def _send_summary(bot, uid, entries):
+async def _send_summary(bot, chat_id, entries):
+    """Send a 5-signal summary to one chat — the user's DM or one
+    of the owner's channels (the owner, 2026-11-29: a channel gets
+    its own summary at 5, in the same CHECKER format)."""
     try:
-        await bot.send_message(chat_id=uid, text=_summary_text(entries),
+        await bot.send_message(chat_id=chat_id, text=_summary_text(entries),
                                parse_mode="HTML")
     except Exception as exc:
-        logger.warning("auto live: summary to %s failed: %s", uid, exc)
-    logger.info("auto live: %d-signal summary to %s", len(entries), uid)
+        logger.warning("auto live: summary to %s failed: %s", chat_id, exc)
+    logger.info("auto live: %d-signal summary to %s", len(entries), chat_id)
 
 
 async def _auto_live_tick(bot, db, now_fn=None):
@@ -467,6 +505,7 @@ async def _auto_live_tick(bot, db, now_fn=None):
     pending = _load_pending(db)
     still_pending = []
     history = _load_history(db)
+    channel_history = _load_channel_history(db)
     try:
         from . import database as users_db
     except Exception:
@@ -516,22 +555,38 @@ async def _auto_live_tick(bot, db, now_fn=None):
             still_pending.append(sig)
             continue
         # Bank the completed signal; every 5th one sends a summary.
+        entry = {"asset": sig["asset"],
+                 "hhmm": sig["minute"][11:16],
+                 "date": sig["minute"][:10],
+                 "direction": sig.get("direction"),
+                 "outcome": outcome}
         key = str(sig["uid"])
         entries = history.get(key) or []
         if not isinstance(entries, list):
             entries = []
-        entries.append({"asset": sig["asset"],
-                        "hhmm": sig["minute"][11:16],
-                        "date": sig["minute"][:10],
-                        "direction": sig.get("direction"),
-                        "outcome": outcome})
+        entries.append(entry)
         if len(entries) >= _SUMMARY_SIGNALS:
             await _send_summary(bot, sig["uid"], entries)
             history[key] = []
         else:
             history[key] = entries
+        # Bank it in each channel this result was sent to (the owner,
+        # 2026-11-29): a channel's own 5-signal summary fires at 5,
+        # independently per channel — channel A hitting 5 sends a
+        # summary while channel B at 3 sends nothing yet.
+        for ch in extra:
+            ch_entries = channel_history.get(str(ch)) or []
+            if not isinstance(ch_entries, list):
+                ch_entries = []
+            ch_entries.append(entry)
+            if len(ch_entries) >= _SUMMARY_SIGNALS:
+                await _send_summary(bot, ch, ch_entries)
+                channel_history[str(ch)] = []
+            else:
+                channel_history[str(ch)] = ch_entries
     _save_pending(db, still_pending)
     _save_history(db, history)
+    _save_channel_history(db, channel_history)
     try:
         subs = users_db.get_auto_subscribers() if users_db else []
     except Exception:
@@ -620,7 +675,8 @@ def _extra_chats_for_asset(db, uid, asset):
     """Extra chats for one subscriber's signal/result for one asset:
     the owner's channels that are ON and have this asset selected
     (the owner, 2026-11-28). Admin-only — other users' signals never
-    go to a channel. The 5-signal summary stays user-only."""
+    go to a channel. A channel that receives a result also banks it
+    toward its own 5-signal summary (the owner, 2026-11-29)."""
     return signal_channels_for_asset(db, uid, asset)
 
 

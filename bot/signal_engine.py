@@ -418,12 +418,12 @@ def _prev_hhmm(hhmm):
     return f"{h:02d}:{m:02d}"
 
 
-def ai_next_signal(db, asset, now=None):
+def ai_next_signal(db, asset, now=None, min_agree=4):
     """Decide the NEXT minute's direction for one asset (the owner,
     2026-11-28). Returns (direction, checks, n_candles) where
     direction is 'CALL'/'PUT' or None, and checks maps each of the
     four tests to the direction it voted for (or None). A signal
-    needs ALL FOUR to agree on the same direction:
+    needs at least `min_agree` checks to vote the same direction:
 
     1. EMA trend (EMA9 vs EMA21 over the last 60 closes today).
     2. RSI(14) zone — CALL only when 50 < RSI < 70, PUT only when
@@ -431,6 +431,11 @@ def ai_next_signal(db, asset, now=None):
     3. The last 3 closed candles, majority (DOJI ignored).
     4. The next minute's HH:MM over the past 5 completed days,
        majority vote, at least 3 voting days and win rate >= 60%.
+
+    min_agree defaults to 4 (all four agree — the high-accuracy
+    rule Live Auto Signal keeps, the owner 2026-11-29). The AI
+    Signal button passes 3 (any 3 of 4 agree). A tie at the top
+    (e.g. 2-2) gives no signal.
 
     Pure engine logic (takes the candle DB explicitly) so both the
     AI Signal button and the Live Auto Signal loop can use it.
@@ -483,9 +488,15 @@ def ai_next_signal(db, asset, now=None):
     direction, win_rate, calls, puts = majority_vote(dirs)
     if direction and (calls + puts) >= 3 and win_rate >= 0.6:
         checks["history"] = direction
-    agreed = {v for v in checks.values() if v}
-    if len(agreed) == 1 and all(v is not None for v in checks.values()):
-        return agreed.pop(), checks, len(recent)
+    # A signal when at least `min_agree` checks vote the same
+    # direction (the owner, 2026-11-29: AI Signal uses 3 of 4;
+    # Live Auto Signal keeps 4). A tie at the top gives no signal.
+    call_votes = sum(1 for v in checks.values() if v == "CALL")
+    put_votes = sum(1 for v in checks.values() if v == "PUT")
+    if call_votes >= min_agree and call_votes > put_votes:
+        return "CALL", checks, len(recent)
+    if put_votes >= min_agree and put_votes > call_votes:
+        return "PUT", checks, len(recent)
     return None, checks, len(recent)
 
 
@@ -607,12 +618,15 @@ def cross_asset_filter(all_signals, max_per_hour=6, max_total=12,
     strength desc; keep a signal ONLY if it is >= 7 minutes from
     EVERY already-kept signal (any asset, not just the same minute)
     — when apply_gap is True; max 1 per same HH:MM (implied by the
-    7-min gap); max max_per_hour per hour; max max_total overall.
-    Fewer, high-accuracy signals win.
+    7-min gap); max max_per_hour per hour; max max_total per
+    2-HOUR segment (00:00-01:59, 02:00-03:59, ..., 22:00-23:59) —
+    so a long window (00:00-23:59) gives signals across the whole
+    day instead of stopping after the first 12 (the owner,
+    2026-11-29). Fewer, high-accuracy signals win.
     apply_gap: True keeps the original behaviour (Auto Live Signal
     uses the default); the FUTURES SIGNAL menu passes False — the
     owner (2026-11-27) replaced the gap with a user-typed win-rate
-    % threshold there. The per-hour / total caps stay either way.
+    % threshold there. The per-hour / per-segment caps stay either way.
     """
     pool = [s for s in all_signals if s.get("win_rate", 0.0) >= min_win_rate]
     pool.sort(key=lambda s: (-s.get("win_rate", 0.0),
@@ -621,6 +635,7 @@ def cross_asset_filter(all_signals, max_per_hour=6, max_total=12,
     kept = []
     kept_minutes = []
     per_hour = {}
+    per_2h = {}
     for s in pool:
         mins = hhmm_to_minutes(s["hhmm"])
         # Cross-asset gap: >= 7 minutes from every kept signal.
@@ -629,11 +644,15 @@ def cross_asset_filter(all_signals, max_per_hour=6, max_total=12,
         hour = s["hhmm"][:2]
         if per_hour.get(hour, 0) >= max_per_hour:
             continue
-        if len(kept) >= max_total:
-            break
+        # Per-2-hour-segment cap (not a global cap): a full segment
+        # skips this signal but later segments still fill.
+        segment = mins // 120
+        if per_2h.get(segment, 0) >= max_total:
+            continue
         kept.append(s)
         kept_minutes.append(mins)
         per_hour[hour] = per_hour.get(hour, 0) + 1
+        per_2h[segment] = per_2h.get(segment, 0) + 1
     kept.sort(key=lambda s: (s["hhmm"], s["asset"]))
     return kept
 

@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import html
 import inspect
+import json
 import logging
 import re
 from datetime import datetime, timedelta, timezone
@@ -33,7 +34,7 @@ from telegram.ext import ContextTypes
 
 from . import (auto_live, candles_db, collector, config, database,
                live_stream, quotex_client, referral)
-from .chart import draw_candles_png
+from .chart import draw_candles_png, draw_trend_png
 from .checker import (build_lookup, check_signals, dot_date,
                       format_check_results, parse_checker_date,
                       parse_signal_line, split_message)
@@ -111,7 +112,7 @@ def _url_btn(text, url, icon=None):
 
 # Premium plans (the owner, 2026-11-28): (price in USD, days).
 # $2 = 1 day, $3 = 5 days, $5 = 15 days, $8 = 1 month (30 days).
-PREMIUM_PLANS = [(2, 1), (3, 5), (5, 15), (8, 30)]
+PREMIUM_PLANS = [(2, 1), (3, 5), (15, 15), (20, 30)]
 
 
 # Main menu: all 21 buttons carry a premium icon; their text is
@@ -410,6 +411,47 @@ def _cancel_admin_dash(user_id):
     entry = _ADMIN_DASH.pop(user_id, None)
     if entry and entry.get("task"):
         entry["task"].cancel()
+
+
+# user_id -> {"task": asyncio.Task} for the Live Payouts board's
+# 10-second auto-refresh (the owner, 2026-11-29) and the AI Signal
+# result's 15-second auto-refresh. Same pattern as the Admin
+# Dashboard loop: the loop edits its message in place, and it MUST
+# stop the moment the user navigates away (any other tap, any typed
+# message, /start) — the cancel helpers run next to
+# _cancel_admin_dash at every navigation site.
+_PAYOUTS_LOOP = {}
+_PAYOUTS_MAX_RUNS = 180  # 10s x 180 = ~30 min
+_PAYOUTS_INTERVAL_SECONDS = 10  # patched to ~0.05 in tests
+_AI_SIGNAL_LOOP = {}
+_AI_SIGNAL_MAX_RUNS = 120  # 15s x 120 = ~30 min
+_AI_SIGNAL_INTERVAL_SECONDS = 15  # patched to ~0.05 in tests
+
+
+def _cancel_payouts_loop(user_id):
+    entry = _PAYOUTS_LOOP.pop(user_id, None)
+    if entry and entry.get("task"):
+        entry["task"].cancel()
+
+
+def _cancel_ai_signal_loop(user_id):
+    entry = _AI_SIGNAL_LOOP.pop(user_id, None)
+    if entry and entry.get("task"):
+        entry["task"].cancel()
+
+
+def _fmt_price(v):
+    """Live price format (same as the candle viewer / chart):
+    >=1000 -> 2 decimals, >=100 -> 3 decimals, else 5 decimals."""
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return "—"
+    if abs(v) >= 1000:
+        return f"{v:,.2f}"
+    if abs(v) >= 100:
+        return f"{v:.3f}"
+    return f"{v:.5f}"
 
 
 async def _run_admin_dashboard(query, context, user_id):
@@ -1307,6 +1349,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
     _cancel_admin_dash(user.id)
+    _cancel_payouts_loop(user.id)
+    _cancel_ai_signal_loop(user.id)
     database.get_or_create_user(user.id, user.username or "")
     # Bot ON/OFF per tier (the owner, 2026-11-28): when the owner
     # switched the bot off for this user's tier, /start answers
@@ -1455,6 +1499,11 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data not in ("menu_admin", "admin_stat_noop", "admin_fill_gaps",
                     "admin_bot_free", "admin_bot_premium"):
         _cancel_admin_dash(user.id)
+    # The Live Payouts and AI Signal refresh loops stop on ANY other
+    # tap (they have no exempt buttons of their own — their Refresh
+    # re-runs the tool, which restarts the loop itself).
+    _cancel_payouts_loop(user.id)
+    _cancel_ai_signal_loop(user.id)
     database.get_or_create_user(user.id, user.username or "")
 
     # Channel gate: members only (except the re-check itself and
@@ -1500,7 +1549,8 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if spec[0] == "an":
             _, tool, assets = spec
             if tool == "ai":
-                await _run_ai_signal(query, context, assets, animate=False)
+                await _run_ai_signal(query, context, assets, animate=False,
+                                     user_id=user.id)
             elif tool == "counter":
                 await _run_counter(query, assets, context)
             elif tool == "trend":
@@ -1525,7 +1575,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             await _run_bot_status(query, context)
         elif spec[0] == "payouts":
-            await _run_payouts(query, context)
+            await _run_payouts(query, context, user_id=user.id)
         return
 
     if data == "check_member":
@@ -1562,7 +1612,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         if approve:
             # The plan length the user picked (the owner,
-            # 2026-11-28: $2/1 day, $3/5, $5/15, $8/30) — never a
+            # 2026-11-28: $2/1 day, $3/5, $15/15, $20/30) — never a
             # hardcoded 30 days.
             days = req.get("days", 30) or 30
             until = database.grant_premium(req["telegram_id"], days=days)
@@ -1954,7 +2004,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode="HTML")
             return
         _free_feature_use(user.id, "payouts")
-        await _run_payouts(query, context)
+        await _run_payouts(query, context, user_id=user.id)
         return
     if data.startswith("payout_"):
         # A payout button opens that market's Market Live detail.
@@ -2029,7 +2079,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if feature:
             _free_feature_use(user.id, feature)
         if tool == "ai":
-            await _run_ai_signal(query, context, assets)
+            await _run_ai_signal(query, context, assets, user_id=user.id)
         elif tool == "counter":
             await _run_counter(query, assets, context)
         elif tool == "trend":
@@ -2080,8 +2130,34 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode="HTML")
             return
         _free_feature_use(user.id, "backtest")
+        # Backtest Lab step 5 (the owner, 2026-11-29): MTG1 or
+        # Non-MTG — the backtest runs in the chosen mode.
+        context.user_data["backtest_days"] = days
+        kb = [[_btn("MTG1", "backtest_mtg1", icon="mtg"),
+               _btn("Non-MTG", "backtest_nonmtg", icon="nomtg")],
+              [_btn("Back", "menu_main", icon="back")]]
+        await query.edit_message_text(
+            f"{pe('diamond')} Backtest Lab — MTG1 or Non-MTG? {pe('chart')}\n"
+            "MTG1 checks the next minute too when the M1 minute loses; "
+            "Non-MTG checks the M1 minute only.",
+            reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
+        return
+    if data in ("backtest_mtg1", "backtest_nonmtg"):
+        # Backtest Lab step 6: run it in the chosen mode.
+        asset = context.user_data.get("backtest_asset")
+        date_str = context.user_data.get("backtest_date")
+        start = context.user_data.get("backtest_start", "09:00")
+        end = context.user_data.get("backtest_end", "10:59")
+        days = context.user_data.get("backtest_days", 2)
+        if not asset or not date_str:
+            await query.edit_message_text(
+                f"{pe('warning')} The backtest inputs are missing — "
+                "open Backtest Lab again from the menu.",
+                reply_markup=back_keyboard(), parse_mode="HTML")
+            return
         await _run_backtest(query, asset=asset, date_str=date_str,
-                            start=start, end=end, days=days)
+                            start=start, end=end, days=days,
+                            with_mtg1=(data == "backtest_mtg1"))
         return
     if data == "menu_news":
         if not _free_feature_allowed(user.id, "news"):
@@ -2200,8 +2276,9 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "menu_about":
         await query.edit_message_text(
             f"{pe('diamond')}{pe('lightning')} Blue Fish Prime — Trading Terminal {pe('sparkle')}\n"
-            f"Created by LITTLE MATRIX. Signals are based on past patterns, not guarantees.\n"
-            f"{CONTACT_LINE}\n\n" + DISCLAIMER,
+            f"Created by LITTLE MATRIX.\n"
+            f"{CONTACT_LINE}\n\n"
+            f"{pe('diamond')} High-confidence signals only. Every signal is filtered by multi-day history and strict accuracy checks, so only the strongest signals reach you.",
             reply_markup=back_keyboard(), parse_mode="HTML")
         return
     if data == "menu_autolive":
@@ -2465,12 +2542,13 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if data == "menu_premium":
         # Get Premium (the owner, 2026-11-28): 4 plans — $2/1 day,
-        # $3/5 days, $5/15 days, $8/1 month. The plan is picked
-        # first; the payment + transaction ID step follows.
+        # $3/5 days, $15/15 days, $20/1 month (prices updated by the
+        # owner, 2026-11-29). The plan is picked first; the payment
+        # + transaction ID step follows.
         kb = [[_btn("$2 — 1 day Premium", "premium_plan_2", icon="money"),
                _btn("$3 — 5 days Premium", "premium_plan_3", icon="money")],
-              [_btn("$5 — 15 days Premium", "premium_plan_5", icon="money"),
-               _btn("$8 — 1 month Premium", "premium_plan_8", icon="money")],
+              [_btn("$15 — 15 days Premium", "premium_plan_15", icon="money"),
+               _btn("$20 — 1 month Premium", "premium_plan_20", icon="money")],
               [_btn("Back", "menu_main", icon="back")]]
         await query.edit_message_text(
             f"{pe('diamond')}{pe('crown')} Get Premium {pe('fire')}\n\n"
@@ -2892,14 +2970,59 @@ async def _run_market(query, assets=None, context=None):
         _store_result_spec(context, query, ("an", "market", assets))
 
 
-async def _run_payouts(query, context=None):
+async def _run_payouts(query, context=None, user_id=None):
     """Payouts from the DB snapshot the collector stores each run.
 
-    Shown as buttons, not a dead list: each button carries the asset
-    + its 1M payout % with a premium money icon (the owner, 2026-11-26).
-    Tapping one opens that market's Market Live detail — a high payout
-    is worth a look before trading it. Best payout first, top 15.
+    Each button shows the asset's LIVE PRICE + its 1M payout %
+    (the owner, 2026-11-29), best payout first, top 15. Tapping one
+    opens that market's Market Live detail — a high payout is worth
+    a look before trading it. The board auto-refreshes every 10
+    seconds while the user is on it (like the Admin Dashboard) and
+    stops the moment they navigate away.
     """
+    text, markup, has_rows = _payouts_board()
+    await query.edit_message_text(text, reply_markup=markup, parse_mode="HTML")
+    if context is not None:
+        _store_result_spec(context, query, ("payouts",))
+    if (has_rows and user_id is not None and context is not None
+            and query.message is not None):
+        chat_id = getattr(query.message, "chat_id", None)
+        if chat_id is not None:
+            _cancel_payouts_loop(user_id)
+            task = asyncio.create_task(_payouts_loop(
+                context.bot, chat_id, query.message.message_id,
+                user_id))
+            _PAYOUTS_LOOP[user_id] = {"task": task}
+
+
+def _live_price(asset):
+    """Live price for one asset: the forming candle's close from
+    live_ticks when the stream published one, else the last stored
+    candle's close. Returns the price or None. Never raises."""
+    try:
+        raw = _db().get_state("live_ticks")
+        if raw:
+            ticks = json.loads(raw)
+            tick = ticks.get(asset) if isinstance(ticks, dict) else None
+            if tick and tick.get("close") is not None:
+                return float(tick["close"])
+    except Exception:
+        pass
+    try:
+        last = _db().last_candle(asset)
+        if last and last.get("close") is not None:
+            return float(last["close"])
+    except Exception:
+        pass
+    return None
+
+
+def _payouts_board():
+    """(text, markup, has_rows) for the Live Payouts board: top 15
+    payouts, each button showing the asset's LIVE PRICE + payout %
+    (the owner, 2026-11-29). The text carries an Updated clock so
+    the 10-second auto-refresh never hits 'Message is not
+    modified'."""
     try:
         rows = _db().get_payouts()
     except Exception:
@@ -2908,27 +3031,57 @@ async def _run_payouts(query, context=None):
         text = (f"{pe('money')} Live Payouts {pe('dollar')}\n"
                 "No payout snapshot yet — the collector stores one on every run. "
                 "Try again after the next collection.")
-        await query.edit_message_text(text, reply_markup=back_keyboard(), parse_mode="HTML")
-        return
+        return text, back_keyboard(), False
     shown = rows[:15]
-    updated = rows[0][3] if rows and rows[0][3] else "—"
+    now = datetime.now(candles_db.DHAKA).strftime("%H:%M:%S")
     text = (f"{pe('money')} Live Payouts (1M) {pe('dollar')}\n{DIVIDER}\n"
             "Tap a market to see its live detail.\n\n"
-            f"Updated: {updated} (Dhaka, next update with the next collection)")
+            f"Updated: {now} (Dhaka, auto-refreshes every 10 seconds)")
     kb = []
     for i in range(0, len(shown), 2):
         row = []
         for a, p, _o, _u in shown[i:i + 2]:
-            label = (f"{display_asset(a)} {p:.0f}%" if p is not None
-                     else f"{display_asset(a)} —")
+            price = _live_price(a)
+            price_txt = _fmt_price(price) if price is not None else "—"
+            pct_txt = f"{p:.0f}%" if p is not None else "—"
+            label = f"{display_asset(a)} {price_txt} {pct_txt}"
             row.append(_btn(label, f"payout_{a}", icon="money"))
         kb.append(row)
     kb.append([_btn("Refresh", "refresh", icon="refresh")])
     kb.append([_btn("Back to Menu", "menu_main", icon="back")])
-    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(kb),
-                                  parse_mode="HTML")
-    if context is not None:
-        _store_result_spec(context, query, ("payouts",))
+    return text, InlineKeyboardMarkup(kb), True
+
+
+async def _payouts_loop(bot, chat_id, message_id, user_id):
+    """Re-render the Live Payouts board every 10s in place (the
+    owner, 2026-11-29). Stops on any edit error, when the snapshot
+    disappears, or when the user navigates away (the entry is
+    cancelled, so the task ends)."""
+    try:
+        for _ in range(_PAYOUTS_MAX_RUNS):
+            await asyncio.sleep(_PAYOUTS_INTERVAL_SECONDS)
+            entry = _PAYOUTS_LOOP.get(user_id)
+            if not entry or entry.get("task") is not asyncio.current_task():
+                return
+            try:
+                text, markup, has_rows = _payouts_board()
+            except Exception:
+                return
+            if not has_rows:
+                return
+            try:
+                await bot.edit_message_text(
+                    chat_id=chat_id, message_id=message_id,
+                    text=text, reply_markup=markup, parse_mode="HTML")
+            except Exception as exc:
+                logger.info("payouts refresh stopped: %s", exc)
+                return
+    except asyncio.CancelledError:
+        pass
+    finally:
+        entry = _PAYOUTS_LOOP.get(user_id)
+        if entry and entry.get("task") is asyncio.current_task():
+            _PAYOUTS_LOOP.pop(user_id, None)
 
 
 async def _run_news(query):
@@ -3067,19 +3220,130 @@ def _resolve_analysis_assets(assets):
     return assets
 
 
-def _ai_next_signal(asset):
+def _ai_next_signal(asset, min_agree=4):
     """Thin wrapper: the AI analysis lives in the engine
-    (ai_next_signal) so the Live Auto Signal loop can use it too."""
-    return ai_next_signal(_db(), asset)
+    (ai_next_signal) so the Live Auto Signal loop can use it too.
+    min_agree is 4 by default (all four checks — Live Auto Signal
+    keeps this); the AI Signal button passes 3 (the owner,
+    2026-11-29)."""
+    return ai_next_signal(_db(), asset, min_agree=min_agree)
 
 
-async def _run_ai_signal(query, context, assets=None, animate=True):
+def _ai_signal_text(asset, direction, checks, hhmm):
+    """The AI Signal result text (the owner, 2026-11-29): clean
+    labels — "Trend" (no EMA9/21), "RSI" (no (14)), "Last 5 day"
+    (no "5-day same-time"). The four check lines still show which
+    checks agree (premium check/cross)."""
+    check_mark = pe("check")
+    cross_mark = pe("cross")
+
+    def _line(label, voted):
+        mark = check_mark if voted else cross_mark
+        return f"{mark} {label}: {voted or '—'}"
+
+    return "\n".join([
+        f"{pe('star')}{pe('diamond')} BLUE FISH PRIME • AI SIGNAL — "
+        f"{display_asset(asset)} {pe('sparkle')}\n{DIVIDER}",
+        f"Next: {hhmm} M1 " + (f"{direction}" if direction
+                               else "No signal — conditions do not agree"),
+        _line("Trend", checks["trend"]),
+        _line("RSI zone", checks["rsi"]),
+        _line("Last 3 candles", checks["last3"]),
+        _line("Last 5 day", checks["history"]),
+    ])
+
+
+def _ai_signal_chart(asset):
+    """(png, last_hhmm) — a chart PNG of the asset's recent candles
+    (last 30, like Auto Live), or (None, last_hhmm) when there is
+    nothing to draw. Never raises."""
+    try:
+        recent = _db_recent_candles(asset, 30)
+    except Exception:
+        return None, ""
+    if not recent:
+        return None, ""
+    last_hhmm = recent[-1].get("hhmm", "")
+    try:
+        png = draw_candles_png(
+            recent, title=f"{display_asset(asset)} — AI Signal")
+    except Exception:
+        return None, last_hhmm
+    return png, last_hhmm
+
+
+def _ai_signal_chart_caption(asset, hhmm, direction):
+    """Caption for the AI Signal chart photo."""
+    if direction:
+        return f"{pe('chart')} {display_asset(asset)} — {hhmm} M1 {direction}"
+    return f"{pe('chart')} {display_asset(asset)} — AI Signal chart"
+
+
+async def _ai_signal_loop(bot, chat_id, message_id, user_id, asset,
+                          last_text, last_chart_hhmm):
+    """Re-run the AI analysis every 15s and update the result in
+    place (the owner, 2026-11-29). The text is edited only when it
+    changed; a fresh chart photo is sent only when a new candle
+    closed since the last chart — so the scan keeps running without
+    spamming photos or hitting 'Message is not modified'. Stops on
+    any edit error or when the user navigates away (the entry is
+    cancelled, so the task ends)."""
+    try:
+        for _ in range(_AI_SIGNAL_MAX_RUNS):
+            await asyncio.sleep(_AI_SIGNAL_INTERVAL_SECONDS)
+            entry = _AI_SIGNAL_LOOP.get(user_id)
+            if not entry or entry.get("task") is not asyncio.current_task():
+                return
+            try:
+                direction, checks, n = _ai_next_signal(asset, min_agree=3)
+            except Exception:
+                return
+            if n < 21:
+                continue  # not enough candles yet — keep waiting
+            now = collector.dhaka_now()
+            hhmm = (now.replace(second=0, microsecond=0)
+                    + timedelta(minutes=1)).strftime("%H:%M")
+            text = _ai_signal_text(asset, direction, checks, hhmm)
+            if text != last_text:
+                try:
+                    await bot.edit_message_text(
+                        chat_id=chat_id, message_id=message_id,
+                        text=text, reply_markup=_refresh_keyboard(),
+                        parse_mode="HTML")
+                    last_text = text
+                except Exception as exc:
+                    logger.info("ai signal refresh stopped: %s", exc)
+                    return
+            png, chart_hhmm = _ai_signal_chart(asset)
+            if png is not None and chart_hhmm != last_chart_hhmm:
+                try:
+                    await bot.send_photo(
+                        chat_id=chat_id, photo=png,
+                        caption=_ai_signal_chart_caption(asset, hhmm, direction),
+                        parse_mode="HTML")
+                    last_chart_hhmm = chart_hhmm
+                except Exception:
+                    pass
+    except asyncio.CancelledError:
+        pass
+    finally:
+        entry = _AI_SIGNAL_LOOP.get(user_id)
+        if entry and entry.get("task") is asyncio.current_task():
+            _AI_SIGNAL_LOOP.pop(user_id, None)
+
+
+async def _run_ai_signal(query, context, assets=None, animate=True,
+                         user_id=None):
     """AI Signal from the DB — the NEXT minute's direction for ONE
-    asset, only when EMA trend, RSI zone, the last 3 candles and the
-    5-day same-time history all agree (see _ai_next_signal). No
-    Quotex login, no Open/Close data, no disclaimer, no Generated
-    line. `assets` is a one-element list (typed asset) or None (the
-    old default-asset behaviour)."""
+    asset, when ANY 3 of the 4 checks agree on the same direction
+    (the owner, 2026-11-29: EMA trend, RSI zone, last 3 candles,
+    5-day same-time history — 3-of-4, not all four). Live Auto
+    Signal keeps the all-four rule. No Quotex login, no Open/Close
+    data, no disclaimer, no Generated line. Sends a chart screenshot
+    (like Auto Live) and auto-refreshes the result every 15 seconds
+    while the user is on this screen (user_id starts the loop; None
+    means a one-shot result with no loop). `assets` is a one-element
+    list (typed asset) or None (the old default-asset behaviour)."""
     if animate:
         try:
             await query.edit_message_text(
@@ -3100,7 +3364,7 @@ async def _run_ai_signal(query, context, assets=None, animate=True):
             reply_markup=back_keyboard(), parse_mode="HTML")
         return
     asset = assets[0]
-    direction, checks, n_candles = _ai_next_signal(asset)
+    direction, checks, n_candles = _ai_next_signal(asset, min_agree=3)
     now = collector.dhaka_now()
     next_min = (now.replace(second=0, microsecond=0)
                 + timedelta(minutes=1))
@@ -3111,33 +3375,41 @@ async def _run_ai_signal(query, context, assets=None, animate=True):
             f"({n_candles} today). Try again after the next collection.",
             reply_markup=back_keyboard(), parse_mode="HTML")
         return
-    check_mark = pe("check")
-    cross_mark = pe("cross")
-
-    def _line(label, voted):
-        mark = check_mark if voted else cross_mark
-        return f"{mark} {label}: {voted or '—'}"
-
-    lines = [
-        f"{pe('star')}{pe('diamond')} BLUE FISH PRIME • AI SIGNAL — "
-        f"{display_asset(asset)} {pe('sparkle')}\n{DIVIDER}",
-        f"Next: {hhmm} M1 " + (f"{direction}" if direction
-                               else "No signal — conditions do not agree"),
-        _line("Trend (EMA9/21)", checks["trend"]),
-        _line("RSI(14) zone", checks["rsi"]),
-        _line("Last 3 candles", checks["last3"]),
-        _line("5-day same-time", checks["history"]),
-    ]
+    text = _ai_signal_text(asset, direction, checks, hhmm)
     await query.edit_message_text(
-        "\n".join(lines),
-        reply_markup=_refresh_keyboard(), parse_mode="HTML")
+        text, reply_markup=_refresh_keyboard(), parse_mode="HTML")
     _store_result_spec(context, query, ("an", "ai", [asset]))
+    # Chart screenshot (like Auto Live) + the 15-second
+    # auto-refresh loop.
+    png, last_chart_hhmm = _ai_signal_chart(asset)
+    if (png is not None and context is not None
+            and getattr(context, "bot", None) is not None):
+        chat_id = getattr(query.message, "chat_id", None) if query.message else None
+        if chat_id is not None:
+            try:
+                await context.bot.send_photo(
+                    chat_id=chat_id, photo=png,
+                    caption=_ai_signal_chart_caption(asset, hhmm, direction),
+                    parse_mode="HTML")
+            except Exception:
+                pass
+            if user_id is not None and query.message is not None:
+                _cancel_ai_signal_loop(user_id)
+                task = asyncio.create_task(_ai_signal_loop(
+                    context.bot, chat_id, query.message.message_id,
+                    user_id, asset, text, last_chart_hhmm))
+                _AI_SIGNAL_LOOP[user_id] = {"task": task}
 
 
 async def _run_counter(query, assets=None, context=None):
     """Candle Scan from the DB: green/red count of each picked
-    market's last 10 candles today. `assets` comes from the picker
-    (str, list or None); None keeps the old default-asset behaviour."""
+    market's last 10 candles today, plus a chart screenshot of
+    those 10 candles with a tick on every up candle and a cross on
+    every down candle (the owner, 2026-11-29). `assets` comes from
+    the picker (str, list or None); None keeps the old
+    default-asset behaviour. On Refresh a fresh screenshot is sent
+    only when a new candle closed since the last chart for that
+    market."""
     assets = _resolve_analysis_assets(assets)
     if not assets:
         await query.edit_message_text(
@@ -3146,6 +3418,7 @@ async def _run_counter(query, assets=None, context=None):
             reply_markup=back_keyboard(), parse_mode="HTML")
         return
     sections = []
+    charts = []  # (asset, recent, marks) to photograph
     for asset in assets:
         recent = _db_recent_candles(asset, 10)
         if not recent:
@@ -3155,6 +3428,10 @@ async def _run_counter(query, assets=None, context=None):
         red = sum(1 for c in recent if c["close"] < c["open"])
         sections.append(f"{display_asset(asset)} (last {len(recent)} today)\n"
                         f"{pe('green')} Green: {green} | {pe('red')} Red: {red}")
+        marks = {i: ("win" if c["close"] > c["open"] else "loss")
+                 for i, c in enumerate(recent)
+                 if c["close"] != c["open"]}
+        charts.append((asset, recent, marks))
     title = (f" — {display_asset(assets[0])}" if len(assets) == 1
              else f" — {len(assets)} markets")
     await query.edit_message_text(
@@ -3164,12 +3441,44 @@ async def _run_counter(query, assets=None, context=None):
         reply_markup=_refresh_keyboard(), parse_mode="HTML")
     if context is not None:
         _store_result_spec(context, query, ("an", "counter", assets))
+    # Chart screenshots — one per market, only when a new candle
+    # closed since the last chart for that market (so Refresh does
+    # not re-send the same picture).
+    if context is not None and getattr(context, "bot", None) is not None:
+        chat_id = getattr(query.message, "chat_id", None) if query.message else None
+        if chat_id is not None:
+            last_chart = context.user_data.get("counter_chart") or {}
+            new_last = dict(last_chart)
+            for asset, recent, marks in charts:
+                last_hhmm = recent[-1].get("hhmm", "")
+                if last_chart.get(asset) == last_hhmm:
+                    continue  # no new candle — keep the old chart
+                try:
+                    png = draw_candles_png(
+                        recent, marks=marks,
+                        title=f"{display_asset(asset)} — last {len(recent)} candles")
+                except Exception:
+                    continue
+                try:
+                    await context.bot.send_photo(
+                        chat_id=chat_id, photo=png,
+                        caption=f"{pe('chart')} {display_asset(asset)} — last {len(recent)} candles",
+                        parse_mode="HTML")
+                    new_last[asset] = last_hhmm
+                except Exception:
+                    pass
+            context.user_data["counter_chart"] = new_last
 
 
 async def _run_trend(query, assets=None, context=None):
     """Trend Scan from the DB: EMA9/21 of each picked market's
-    last 60 candles today. `assets` comes from the picker (str, list
-    or None); None keeps the old default-asset behaviour."""
+    last 60 candles today, plus a chart screenshot with the EMA 9/21
+    overlay and an RSI(14) panel (the owner, 2026-11-29 — the
+    VIEWER's chart stays clean by his choice, but the BOT's Trend
+    Scan chart shows EMA and RSI here). `assets` comes from the
+    picker (str, list or None); None keeps the old default-asset
+    behaviour. On Refresh a fresh chart is sent only when a new
+    candle closed since the last chart for that market."""
     assets = _resolve_analysis_assets(assets)
     if not assets:
         await query.edit_message_text(
@@ -3178,6 +3487,7 @@ async def _run_trend(query, assets=None, context=None):
             reply_markup=back_keyboard(), parse_mode="HTML")
         return
     sections = []
+    charts = []  # (asset, recent) to photograph
     for asset in assets:
         recent = _db_recent_candles(asset, 60)
         if len(recent) < 21:
@@ -3192,6 +3502,7 @@ async def _run_trend(query, assets=None, context=None):
         sections.append(f"{display_asset(asset)}\n"
                         f"{trend_emoji} Trend: {trend}\n"
                         f"EMA9: {e9:.5f} | EMA21: {e21:.5f}")
+        charts.append((asset, recent))
     title = (f" — {display_asset(assets[0])}" if len(assets) == 1
              else f" — {len(assets)} markets")
     await query.edit_message_text(
@@ -3201,15 +3512,45 @@ async def _run_trend(query, assets=None, context=None):
         reply_markup=_refresh_keyboard(), parse_mode="HTML")
     if context is not None:
         _store_result_spec(context, query, ("an", "trend", assets))
+    # Trend charts — one per market, only when a new candle closed
+    # since the last chart for that market (so Refresh does not
+    # re-send the same picture).
+    if context is not None and getattr(context, "bot", None) is not None:
+        chat_id = getattr(query.message, "chat_id", None) if query.message else None
+        if chat_id is not None:
+            last_chart = context.user_data.get("trend_chart") or {}
+            new_last = dict(last_chart)
+            for asset, recent in charts:
+                last_hhmm = recent[-1].get("hhmm", "")
+                if last_chart.get(asset) == last_hhmm:
+                    continue  # no new candle — keep the old chart
+                try:
+                    png = draw_trend_png(
+                        recent,
+                        title=f"{display_asset(asset)} — trend (EMA9/21 + RSI)")
+                except Exception:
+                    continue
+                try:
+                    await context.bot.send_photo(
+                        chat_id=chat_id, photo=png,
+                        caption=f"{pe('chart')} {display_asset(asset)} — trend (EMA9/21 + RSI)",
+                        parse_mode="HTML")
+                    new_last[asset] = last_hhmm
+                except Exception:
+                    pass
+            context.user_data["trend_chart"] = new_last
 
 
 async def _run_backtest(query, asset=None, date_str=None,
-                      start="09:00", end="10:59", days=2):
+                      start="09:00", end="10:59", days=2, with_mtg1=False):
     """Backtest Lab from the DB: signals for one test date + time
     window, built from the `days` days BEFORE the test date
     (majority vote), then checked against the test date's actual
-    candles. Defaults (no arguments) keep the old behaviour:
-    yesterday 09:00-10:59, 2 training days, the default asset."""
+    candles. `with_mtg1` (the owner, 2026-11-29): MTG1 checks the
+    next minute too when the M1 minute loses; Non-MTG checks the M1
+    minute only — exactly like the CHECKER. Defaults (no arguments)
+    keep the old behaviour: yesterday 09:00-10:59, 2 training days,
+    the default asset, Non-MTG."""
     try:
         await query.edit_message_text(
             f"{pe('hourglass')} Running backtest... {pe('chart')}", parse_mode="HTML")
@@ -3253,9 +3594,11 @@ async def _run_backtest(query, asset=None, date_str=None,
             reply_markup=back_keyboard(), parse_mode="HTML")
         return
     lookup = build_lookup(db.get_candles(asset, test_date), asset)
-    results, summary = check_signals(lines, lookup, test_date, with_mtg1=False)
+    results, summary = check_signals(lines, lookup, test_date,
+                                     with_mtg1=with_mtg1)
     text = format_check_results(results, summary, header=False)
-    full = (f"{pe('chart')}{pe('diamond')} BACKTEST LAB — {display_asset(asset)} {test_date} {start}-{end}\n"
+    mode_label = "MTG1" if with_mtg1 else "Non-MTG"
+    full = (f"{pe('chart')}{pe('diamond')} BACKTEST LAB — {display_asset(asset)} {test_date} {start}-{end} ({mode_label})\n"
             f"Signals built from {', '.join(train)} (majority vote), checked against {test_date}.\n"
             f"{DIVIDER}\n{text}")
     # The full list is always shown (the owner, 2026-11-27) — split
@@ -3343,8 +3686,11 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text or ""
     user = update.effective_user
     # A typed message means the owner is not looking at the dashboard
-    # any more — stop its refresh (the owner, 2026-11-27).
+    # any more — stop its refresh (the owner, 2026-11-27). The same
+    # goes for the Live Payouts and AI Signal refresh loops.
     _cancel_admin_dash(user.id)
+    _cancel_payouts_loop(user.id)
+    _cancel_ai_signal_loop(user.id)
 
     # Channel gate: members only (same as /start and the menu).
     if not await _is_channel_member(context.bot, user.id):
@@ -3458,7 +3804,8 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         working = await update.message.reply_text(
             f"{pe('hourglass')} Analysing {display_asset(asset)}... {pe('chart')}",
             parse_mode="HTML")
-        await _run_ai_signal(_MessageQuery(working), context, [asset])
+        await _run_ai_signal(_MessageQuery(working), context, [asset],
+                             user_id=user.id)
         return
 
     if flow == "futures_pct":
@@ -3529,11 +3876,17 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "That date is in the future — send today or an earlier date.",
                 reply_markup=back_keyboard(), parse_mode="HTML")
             return
+        # Fast existence probe (the owner, 2026-11-29): has_date()
+        # is one LIMIT 1 range query. The old code called
+        # get_dates() (no asset), which fetched EVERY candle's
+        # timestamp (~1M rows) just to answer this — that is why the
+        # next prompt took so long to appear after typing a date.
+        # On a DB error, fail open (do not block the user).
         try:
-            have_dates = candles_db.get_candle_db().get_dates()
+            has = candles_db.get_candle_db().has_date(date_str)
         except Exception:
-            have_dates = []
-        if have_dates and date_str not in have_dates:
+            has = True
+        if not has:
             await update.message.reply_text(
                 f"No candles for {date_str} in the database — "
                 "send another date.",
