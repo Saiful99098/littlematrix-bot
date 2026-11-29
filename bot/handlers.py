@@ -1425,8 +1425,12 @@ async def _show_futures_days_question(query, context):
         kb = [[_btn("1 Day", "fs_days_1", icon="days"),
                _btn("2 Days", "fs_days_2", icon="days"),
                _btn("3 Days", "fs_days_3", icon="days"),
+               _btn("4 Days", "fs_days_4", icon="days"),
                _btn("5 Days", "fs_days_5", icon="days")],
-              [_btn("7 Days", "fs_days_7", icon="days"),
+              [_btn("6 Days", "fs_days_6", icon="days"),
+               _btn("7 Days", "fs_days_7", icon="days"),
+               _btn("8 Days", "fs_days_8", icon="days"),
+               _btn("9 Days", "fs_days_9", icon="days"),
                _btn("10 Days", "fs_days_10", icon="days")],
               [_btn("Back", "menu_main", icon="back")]]
         await query.edit_message_text(
@@ -2607,7 +2611,11 @@ def _futures_template_head(mode, date_dot, pct):
     premium emojis, no extra lines, a blank line between the header
     lines (the owner, 2026-11-27: the packed header looked cramped).
     The date is the day the signals are FOR (today), in DD.MM.YYYY.
-    The 'Avoid Below' % is the user-typed threshold. The MARTINGALE
+    The 'Avoid Below' % is ALWAYS 80% (the owner, 2026-11-29) —
+    no matter what % the user typed (70%, 95%, anything). The
+    pct argument is kept for call-site compatibility, but only the
+    DISPLAYED header is fixed: the actual signal filtering still
+    uses the user's typed % exactly as before. The MARTINGALE
     line is replaced by 'MTG 1 STEP' (the owner, 2026-11-27). Where
     the owner's template has a Unicode emoji with no premium match
     in the packs, it is dropped, not kept as Unicode (premium-only
@@ -2618,7 +2626,7 @@ def _futures_template_head(mode, date_dot, pct):
             f"{DIVIDER}\n\n"
             f"{pe('sparkle')}{date_dot}{pe('star')}\n\n"
             f"{pe('hourglass')}TIMEZONE: UTC/GMT +6:00 [DHAKA, BANGLADESH]\n\n"
-            f"{pe('warning')}Filtered {_fs_pairs_label(mode)} — Avoid Below {pct}% &amp; Doji Candles\n\n"
+            f"{pe('warning')}Filtered {_fs_pairs_label(mode)} — Avoid Below 80% &amp; Doji Candles\n\n"
             f"{pe('red')} MTG 1 STEP\n\n"
             f"{pe('next')}1 MINUTES:\n\n"
             f" {pe('fire')} BLUE FISH PRIME {pe('fire')}")

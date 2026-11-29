@@ -525,7 +525,12 @@ def test_handlers_db_end_to_end():
             handlers._compute_futures_text(Ctx(), "09:00", "10:59"))
         assert "FUTURE SIGNALS — OTC FS" in text, text
         assert "MTG 1 STEP" in text, text
-        assert "Avoid Below 70%" in text, text
+        # Fix 26 (the owner, 2026-11-29): the header ALWAYS shows
+        # "Avoid Below 80%" — even though this run filters at the
+        # default typed 70% (no fs_pct in the context). The typed %
+        # still controls the filtering; only the header is fixed.
+        assert "Avoid Below 80%" in text, text
+        assert "Avoid Below 70%" not in text, text
         assert "Source: db" not in text, text
         assert "Days:" not in text, text
         assert "Generated:" not in text, text

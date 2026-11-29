@@ -1,4 +1,4 @@
-"""Fixes 22-24 batch (the owner, 2026-11-29).
+"""Fixes 22-25 batch (the owner, 2026-11-29).
 
 Run: python tests/test_fixes_22_23_24.py
 
@@ -14,6 +14,8 @@ Fix 24 — FS generation, new logic (all 4 modes: OTC, Blackout,
   ranking (90%+ first); 7-min gap enforced; sparse hours filled
   with slightly lower-% signals (5-point steps down to
   max(typed% - 20, 60%)).
+Fix 25 — FS days picker: ALL 10 day buttons (1-5 on row 1, 6-10 on
+  row 2); 4, 6, 8, 9 were missing.
 """
 from __future__ import annotations
 
@@ -344,9 +346,10 @@ def test_fix24_tiered_ranking():
 
 
 def test_fix24_days_picker_1_to_10():
-    """The FS days question offers 1, 2, 3, 5, 7 and 10 days (db
-    mode, 'last 10 full days'); tapping 10 Days stores 10 and moves
-    on to the win-% prompt."""
+    """The FS days question offers ALL 10 days (db mode, 'last 10
+    full days'): 1-5 on row 1, 6-10 on row 2. Tapping 6 Days / 8 Days
+    stores 6 / 8 (Fix 25 — 4, 6, 8, 9 were missing); tapping 10 Days
+    stores 10 and moves on to the win-% prompt."""
     db, tmp = _tmp_db()
     restore = _setup(db)
     restore_users = _setup_users()
@@ -355,10 +358,21 @@ def test_fix24_days_picker_1_to_10():
         q = FakeQuery("menu_futures")
         asyncio.run(handlers._show_futures_days_question(q, ctx))
         by_cb = {b.callback_data: b for b in _last_buttons(q)}
-        for n in (1, 2, 3, 5, 7, 10):
+        for n in range(1, 11):
             assert f"fs_days_{n}" in by_cb, by_cb
+        rows = [[b.callback_data for b in row]
+                for row in q.markups[-1].inline_keyboard]
+        assert rows[0] == [f"fs_days_{n}" for n in (1, 2, 3, 4, 5)], rows
+        assert rows[1] == [f"fs_days_{n}" for n in (6, 7, 8, 9, 10)], rows
         assert "last 10 full days" in q.texts[-1], q.texts[-1]
         assert "last 5 full days" not in q.texts[-1], q.texts[-1]
+        # Fix 25: the previously missing buttons store their day count.
+        _drive(ctx, q, "fs_days_6")
+        assert ctx.user_data["fs_days"] == 6, ctx.user_data
+        asyncio.run(handlers._show_futures_days_question(q, ctx))
+        _drive(ctx, q, "fs_days_8")
+        assert ctx.user_data["fs_days"] == 8, ctx.user_data
+        asyncio.run(handlers._show_futures_days_question(q, ctx))
         _drive(ctx, q, "fs_days_10")
         assert ctx.user_data["fs_days"] == 10, ctx.user_data
         assert "Win rate filter" in q.texts[-1], q.texts[-1]
@@ -366,8 +380,9 @@ def test_fix24_days_picker_1_to_10():
     finally:
         restore_users()
         restore()
-    print("PASS Fix 24) days picker offers 1-10 days; 10 Days stores "
-          "10 and advances to the win-% prompt")
+    print("PASS Fix 24/25) days picker offers ALL 10 days (1-5, 6-10); "
+          "6/8 Days store 6/8; 10 Days stores 10 and advances to the "
+          "win-% prompt")
 
 
 def test_fix24_ten_days_used_by_engine():
