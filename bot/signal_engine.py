@@ -425,7 +425,8 @@ def _prev_hhmm(hhmm):
     return f"{h:02d}:{m:02d}"
 
 
-def ai_next_signal(db, asset, now=None, min_agree=4):
+def ai_next_signal(db, asset, now=None, min_agree=4, history_days=5,
+                   min_history_wr=0.60):
     """Decide the NEXT minute's direction for one asset (the owner,
     2026-11-28). Returns (direction, checks, n_candles) where
     direction is 'CALL'/'PUT' or None, and checks maps each of the
@@ -436,13 +437,18 @@ def ai_next_signal(db, asset, now=None, min_agree=4):
     2. RSI(14) zone — CALL only when 50 < RSI < 70, PUT only when
        30 < RSI < 50 (extremes and the neutral 50 give no signal).
     3. The last 3 closed candles, majority (DOJI ignored).
-    4. The next minute's HH:MM over the past 5 completed days,
-       majority vote, at least 3 voting days and win rate >= 60%.
+    4. The next minute's HH:MM over the past `history_days`
+       completed days, majority vote, at least 3 voting days and
+       win rate >= `min_history_wr`.
 
     min_agree defaults to 4 (all four agree — the high-accuracy
     rule Live Auto Signal keeps, the owner 2026-11-29). The AI
     Signal button passes 3 (any 3 of 4 agree). A tie at the top
     (e.g. 2-2) gives no signal.
+
+    history_days defaults to 5 and min_history_wr to 0.60 (the
+    behaviour the AI Signal button keeps). Live Auto Signal
+    passes 8 days and the user's picked % (Fix 31, 2026-11-30).
 
     Pure engine logic (takes the candle DB explicitly) so both the
     AI Signal button and the Live Auto Signal loop can use it.
@@ -480,10 +486,12 @@ def ai_next_signal(db, asset, now=None, min_agree=4):
     if votes and votes.count("CALL") != votes.count("PUT"):
         checks["last3"] = ("CALL" if votes.count("CALL") > votes.count("PUT")
                            else "PUT")
-    # 4. The next minute's HH:MM over the past 5 completed days.
+    # 4. The next minute's HH:MM over the past `history_days`
+    # completed days (Fix 31: Live Auto Signal uses 8, the AI
+    # Signal button keeps the default 5).
     next_min = (now.replace(second=0, microsecond=0) + _td(minutes=1))
     hhmm = next_min.strftime("%H:%M")
-    dates, _ = available_signal_dates(db, asset, 5, now=now)
+    dates, _ = available_signal_dates(db, asset, history_days, now=now)
     dirs = []
     for day in load_days_from_db(db, asset, dates):
         for c in day:
@@ -493,7 +501,7 @@ def ai_next_signal(db, asset, now=None, min_agree=4):
                 dirs.append(candle_direction(c))
                 break
     direction, win_rate, calls, puts = majority_vote(dirs)
-    if direction and (calls + puts) >= 3 and win_rate >= 0.6:
+    if direction and (calls + puts) >= 3 and win_rate >= min_history_wr:
         checks["history"] = direction
     # A signal when at least `min_agree` checks vote the same
     # direction (the owner, 2026-11-29: AI Signal uses 3 of 4;
@@ -765,8 +773,30 @@ def load_days_from_db(db, asset, dates):
     Returns [day1, day2, ...] in the same raw-dict shape
     generate_futures_signals() expects (datetime in Dhaka + O/H/L/C).
     Dates with no candles give an empty list (skipped by the engine).
+
+    Fix 28: one batched range query (get_candles_multi) instead of
+    one query per date — same return values, in the same order.
+    DBs without the batched helper fall back to the per-date loads.
     """
+    if hasattr(db, "get_candles_multi"):
+        by_date = db.get_candles_multi(asset, dates)
+        return [by_date.get(d, []) for d in dates]
     return [db.get_candles(asset, d) for d in dates]
+
+
+def load_days_for_assets(db, assets, dates):
+    """{asset: [day1, day2, ...]} for several assets at once.
+
+    Fix 28: one query for all assets+dates (get_candles_multi_assets)
+    when the DB supports it — the ALL-assets generation used to run
+    one query per (asset, date). Same per-asset lists as
+    load_days_from_db() would return, in the same order.
+    """
+    if hasattr(db, "get_candles_multi_assets"):
+        by_asset = db.get_candles_multi_assets(assets, dates)
+        return {a: [by_asset.get(a, {}).get(d, []) for d in dates]
+                for a in assets}
+    return {a: load_days_from_db(db, a, dates) for a in assets}
 
 
 def available_signal_dates(db, asset, n_days, now=None):
@@ -793,12 +823,18 @@ def available_signal_dates(db, asset, n_days, now=None):
 
 def generate_futures_signals_from_db(db, asset, dates, start="00:00",
                                      end="23:59", min_win_rate=MIN_WIN_RATE,
-                                     apply_trend=False, apply_gap=True):
+                                     apply_trend=False, apply_gap=True,
+                                     days_data=None):
     """FUTURES signals from DB candles — same engine, same 4-layer
     filter, same output format as generate_futures_signals().
 
-    dates: list of 'YYYY-MM-DD' strings (past days)."""
-    days_data = load_days_from_db(db, asset, dates)
+    dates: list of 'YYYY-MM-DD' strings (past days).
+    days_data: optional preloaded [day1, day2, ...] (see
+    load_days_from_db / load_days_for_assets) — when given, no DB
+    query runs here; the caller already loaded the candles once
+    (Fix 28: the multi-asset path loads all assets in one query)."""
+    if days_data is None:
+        days_data = load_days_from_db(db, asset, dates)
     return generate_futures_signals(days_data, asset, start, end,
                                     min_win_rate=min_win_rate,
                                     apply_trend=apply_trend,
@@ -807,10 +843,13 @@ def generate_futures_signals_from_db(db, asset, dates, start="00:00",
 
 def generate_prev_minute_signals_from_db(db, asset, dates, start="00:00",
                                          end="23:59", mode="BLACKOUT",
-                                         min_win_rate=MIN_WIN_RATE):
+                                         min_win_rate=MIN_WIN_RATE,
+                                         days_data=None):
     """BLACKOUT / WHITEOUT signals from DB candles — the T-1 engine
-    (see generate_prev_minute_signals). dates: past days."""
-    days_data = load_days_from_db(db, asset, dates)
+    (see generate_prev_minute_signals). dates: past days.
+    days_data: optional preloaded days (same as above)."""
+    if days_data is None:
+        days_data = load_days_from_db(db, asset, dates)
     return generate_prev_minute_signals(days_data, asset, start, end,
                                         mode=mode,
                                         min_win_rate=min_win_rate)

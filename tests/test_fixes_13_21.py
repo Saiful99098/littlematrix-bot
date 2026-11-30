@@ -612,92 +612,6 @@ def test_fix18_ai_signal_display_and_chart():
           "15s loop registered and cancellable")
 
 
-# ---- Fix 19: Backtest Lab MTG1 / Non-MTG ----
-
-def _flat_day(asset, date_str, strong):
-    """A full day of flat (DOJI) candles at 100.0, except the hhmm
-    in `strong` ({hhmm: direction}) which are strong candles. Used
-    for the backtest test so the training day yields exactly the
-    forced signals (no random-walk noise, no 7-min gap drops)."""
-    day = []
-    for minute in range(1440):
-        hh, mm = divmod(minute, 60)
-        hhmm = f"{hh:02d}:{mm:02d}"
-        if hhmm in strong:
-            direction = strong[hhmm]
-            if direction == "CALL":
-                o, c = 100.0, 100.2
-            else:
-                o, c = 100.2, 100.0
-            day.append({"datetime": f"{date_str} {hhmm}:00", "hhmm": hhmm,
-                        "open": o, "high": 100.21, "low": 99.99, "close": c})
-        else:
-            day.append({"datetime": f"{date_str} {hhmm}:00", "hhmm": hhmm,
-                        "open": 100.0, "high": 100.05, "low": 99.95,
-                        "close": 100.0})
-    return day
-
-
-def test_fix19_backtest_mtg_choice():
-    """Backtest Lab asks MTG1 or Non-MTG after the days step; the
-    header shows the mode; MTG1 flips a signal that loses M1 but
-    wins the next minute from LOSS to WIN (the dot)."""
-    db, tmp = _tmp_db()
-    # Training day 2026-11-20: only 09:02 is a strong CALL -> the
-    # backtest generates exactly one signal (09:02 CALL). Test day
-    # 2026-11-21: 09:02 is PUT (M1 loss) and 09:03 is CALL (the
-    # MTG1 candle wins in the same direction).
-    d20 = _flat_day("BTCUSD_otc", "2026-11-20", {"09:02": "CALL"})
-    d21 = _flat_day("BTCUSD_otc", "2026-11-21",
-                    {"09:02": "PUT", "09:03": "CALL"})
-    db.insert_candles("BTCUSD_otc",
-                      rows_from_raw(to_raw(d20) + to_raw(d21)))
-    restore = _setup(db)
-    restore_users = _setup_users()
-    try:
-        # Non-MTG run.
-        ctx = FakeContext()
-        q = FakeQuery("menu_backtest")
-        _drive(ctx, q, "menu_backtest")
-        _send_text(ctx, "BTCUSD-OTC")
-        _send_text(ctx, "2026-11-21")
-        _send_text(ctx, "09:00 10:59")
-        _drive(ctx, q, "backtest_days_1")
-        assert "MTG1 or Non-MTG" in q.texts[-1], q.texts[-1]
-        assert _button(q, "backtest_mtg1") is not None, q.texts[-1]
-        assert _button(q, "backtest_nonmtg") is not None, q.texts[-1]
-        q2 = FakeQuery("backtest_nonmtg")
-        _drive(ctx, q2, "backtest_nonmtg")
-        nonmtg = q2.texts[-1]
-        assert "BACKTEST LAB" in nonmtg, nonmtg
-        assert "(Non-MTG)" in nonmtg, nonmtg
-        assert "BTCUSD-OTC,09:02" in nonmtg, nonmtg
-        line_nonmtg = [ln for ln in nonmtg.splitlines()
-                       if "BTCUSD-OTC,09:02" in ln][0]
-        assert line_nonmtg.endswith(pe("cross")), line_nonmtg
-        # MTG1 run (a fresh flow on the same context).
-        ctx2 = FakeContext()
-        q3 = FakeQuery("menu_backtest")
-        _drive(ctx2, q3, "menu_backtest")
-        _send_text(ctx2, "BTCUSD-OTC")
-        _send_text(ctx2, "2026-11-21")
-        _send_text(ctx2, "09:00 10:59")
-        _drive(ctx2, q3, "backtest_days_1")
-        q4 = FakeQuery("backtest_mtg1")
-        _drive(ctx2, q4, "backtest_mtg1")
-        mtg = q4.texts[-1]
-        assert "BACKTEST LAB" in mtg, mtg
-        assert "(MTG1)" in mtg, mtg
-        line_mtg = [ln for ln in mtg.splitlines()
-                    if "BTCUSD-OTC,09:02" in ln][0]
-        assert line_mtg.endswith(pe("check") + "."), line_mtg
-    finally:
-        restore_users()
-        restore()
-    print("PASS Fix 19) Backtest Lab: MTG1/Non-MTG choice, mode in "
-          "header, MTG1 flips an M1 loss to a win")
-
-
 # ---- Fix 20: About — High Confidence text, disclaimers removed ----
 
 def test_fix20_about_high_confidence():
@@ -839,7 +753,6 @@ def main():
     test_fix17_trend_scan_chart()
     test_fix18_ai_signal_3_of_4()
     test_fix18_ai_signal_display_and_chart()
-    test_fix19_backtest_mtg_choice()
     test_fix20_about_high_confidence()
     test_fix21_channel_five_signal_summary()
     test_fix9_premium_prices()

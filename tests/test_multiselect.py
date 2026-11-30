@@ -474,52 +474,6 @@ def test_refresh_reruns_same_result():
     print("PASS f) AI Signal typed asset + Refresh re-runs; unknown message says so")
 
 
-def test_backtest_manual_inputs():
-    """h) The owner, 2026-11-28: Backtest Lab takes asset, date, time
-    window and days by hand — no more fixed yesterday 09:00-10:59."""
-    db, tmp = _tmp_db()
-    _load_two_assets_two_days(db)
-    restore = _setup(db)
-    try:
-        ctx = FakeContext()
-        q = FakeQuery("menu_backtest")
-        _drive(ctx, q, "menu_backtest")
-        assert "Send the asset name" in q.texts[-1], q.texts[-1]
-        # A bad asset asks again, keeping the flow.
-        upd = _send_text(ctx, "NOPE-OTC")
-        assert "do not have that asset" in upd.message.texts[-1], upd.message.texts[-1]
-        upd = _send_text(ctx, "BTCUSD-OTC")
-        assert "Which date" in upd.message.texts[-1], upd.message.texts[-1]
-        # A future date asks again.
-        upd = _send_text(ctx, "2027-01-01")
-        assert "not valid" in upd.message.texts[-1], upd.message.texts[-1]
-        upd = _send_text(ctx, "2026-11-21")
-        assert "Which time window" in upd.message.texts[-1], upd.message.texts[-1]
-        # A bad time asks again.
-        upd = _send_text(ctx, "10:59 09:00")
-        assert "not valid" in upd.message.texts[-1], upd.message.texts[-1]
-        upd = _send_text(ctx, "09:00 10:59")
-        assert "how many days" in upd.message.texts[-1], upd.message.texts[-1]
-        # Pick 1 training day -> the MTG1/Non-MTG choice (the owner,
-        # 2026-11-29) -> tap Non-MTG and the backtest runs for
-        # 2026-11-21, built from 2026-11-20.
-        q2 = FakeQuery("backtest_days_1")
-        _drive(ctx, q2, "backtest_days_1")
-        assert "MTG1 or Non-MTG" in q2.texts[-1], q2.texts[-1]
-        q3 = FakeQuery("backtest_nonmtg")
-        _drive(ctx, q3, "backtest_nonmtg")
-        result = q3.texts[-1]
-        assert "BACKTEST LAB" in result, result
-        assert "BTCUSD-OTC" in result, result
-        assert "2026-11-21" in result, result
-        assert "09:00-10:59" in result, result
-        assert "2026-11-20" in result, result
-        assert "Total:" in result, result
-    finally:
-        restore()
-    print("PASS h) Backtest Lab: asset + date + time + days by hand, with validation")
-
-
 def test_market_live_improved():
     """i) The owner, 2026-11-28: Market Live shows the live price +
     change, the last 5 candles, support/resistance, the payout %
@@ -547,7 +501,7 @@ def test_market_live_improved():
     print("PASS i) Market Live: live price, last 5, S/R, payout, signal hint")
 
 
-def _seed_filter_days(db):
+def _seed_backtest_days(db):
     """Past 2 days (2026-11-20/21) for BTCUSD_otc with a controlled
     pattern, so the rebuilt filter's three checks are separable:
     08:59 PUT + 09:00 CALL on both days (Blackout: T opposite T-1),
@@ -573,26 +527,28 @@ def _seed_filter_days(db):
     return db.insert_candles("BTCUSD_otc", rows)
 
 
-def test_signal_filter_rebuilt():
+def test_backtest_lab_filter():
     """j) The owner, 2026-11-28: Signal Filter rebuilt — the pasted
     list is analysed from the DB (win % + trend + Blackout/Whiteout),
     days and % are asked, only the passing lines are kept, and a
-    download-style progress bar is shown while filtering."""
+    download-style progress bar is shown while filtering.
+    Fix 32 (2026-11-30): the filter was renamed Backtest Lab
+    (menu_backtest / backtest_days_) — the flow is unchanged."""
     import bot.handlers as handlers
     db, tmp = _tmp_db()
-    _seed_filter_days(db)
+    _seed_backtest_days(db)
     _load_today(db, "BTCUSD_otc")  # today: 60 candles, trend UP.
     restore = _setup(db)
     try:
         ctx = FakeContext()
-        q = FakeQuery("menu_filter")
-        _drive(ctx, q, "menu_filter")
+        q = FakeQuery("menu_backtest")
+        _drive(ctx, q, "menu_backtest")
         assert "Send the signal list" in q.texts[-1], q.texts[-1]
         upd = _send_text(ctx, "BTCUSD-OTC,09:00 M1 CALL\n"
                               "BTCUSD-OTC,09:00 M1 PUT\n"
                               "BTCUSD-OTC,09:05 M1 PUT")
         assert "How many days" in upd.message.texts[-1], upd.message.texts
-        _drive(ctx, q, "filter_days_2")
+        _drive(ctx, q, "backtest_days_2")
         assert "minimum win rate" in q.texts[-1], q.texts[-1]
         upd2 = _send_text(ctx, "70")
         # The progress bar was shown on the working message, then the
@@ -600,14 +556,14 @@ def test_signal_filter_rebuilt():
         working_texts = upd2.message.working.texts
         assert any("Filtering..." in t for t in working_texts), working_texts
         result = working_texts[-1]
-        assert "Filter Results" in result, result
+        assert "Backtest Lab Results" in result, result
         assert "BTCUSD-OTC,09:00 M1 CALL" in result, result
         assert "BTCUSD-OTC,09:00 M1 PUT" not in result, result
         assert "BTCUSD-OTC,09:05 M1 PUT" not in result, result
         assert "Filtered: 1/3 kept" in result, result
     finally:
         restore()
-    print("PASS j) Signal Filter rebuilt: win% + trend + Blackout, "
+    print("PASS j) Backtest Lab (filter): win% + trend + Blackout, "
           "days + %, progress bar, input format kept")
 
 
@@ -757,9 +713,8 @@ if __name__ == "__main__":
     test_futures_select_all_toggle()
     test_refresh_reruns_same_result()
     test_ai_next_signal_agrees_on_call()
-    test_backtest_manual_inputs()
     test_market_live_improved()
-    test_signal_filter_rebuilt()
+    test_backtest_lab_filter()
     test_checker_loss_candle_report()
     test_botstatus_refresh()
     test_payouts_as_buttons()

@@ -18,9 +18,10 @@ later step; on Render they reset when the service restarts.
 """
 from __future__ import annotations
 
+import calendar
 import logging
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import date as _date, datetime, timedelta, timezone
 
 from . import config
 
@@ -118,6 +119,63 @@ def _dhaka_str_from_utc_iso(iso_str):
     """UTC ISO string -> Dhaka 'YYYY-MM-DD HH:MM:SS' string."""
     dt = datetime.strptime(iso_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
     return dt.astimezone(DHAKA).strftime("%Y-%m-%d %H:%M:%S")
+
+
+# Fix 28 (the owner, 2026-11-30): the old row conversion did TWO
+# strptime calls + astimezone + strftime per candle (~34 us/row —
+# ~30 s for a 60-asset x 10-day generation). This is the fast
+# replacement: parse the timestamp once (int slices for a string,
+# attributes for a datetime) and build the Dhaka string with an
+# f-string. Same values out, ~4 us/row. The +6h day rollover (UTC
+# 18:00-23:59 is the next Dhaka date) reuses a tiny per-date cache
+# so the common case never builds a date object.
+_NEXT_DHAKA_DATE = {}
+
+
+def _next_date_str(y, mo, d):
+    """'YYYY-MM-DD' for the day after (y, mo, d), cached per date."""
+    key = (y, mo, d)
+    s = _NEXT_DHAKA_DATE.get(key)
+    if s is None:
+        nd = _date(y, mo, d) + timedelta(days=1)
+        s = f"{nd.year:04d}-{nd.month:02d}-{nd.day:02d}"
+        _NEXT_DHAKA_DATE[key] = s
+    return s
+
+
+def _candle_from_row(ts, o, h, low, c):
+    """One DB row -> raw-like candle dict.
+
+    Exactly the shape/values the old code produced (see
+    get_candles): {"time": unix, "datetime": "YYYY-MM-DD HH:MM:SS"
+    (Dhaka), "H", "L", "O", "C"}. `ts` is a 'YYYY-MM-DD HH:MM:SS'
+    UTC string (SQLite) or a datetime (Postgres TIMESTAMP — naive
+    values are stored UTC, per this module's contract).
+    """
+    if isinstance(ts, datetime):
+        y, mo, d = ts.year, ts.month, ts.day
+        hh, mi, s = ts.hour, ts.minute, ts.second
+        if ts.tzinfo is None:
+            epoch = int(ts.replace(tzinfo=UTC).timestamp())
+        else:
+            epoch = int(ts.astimezone(UTC).timestamp())
+    else:
+        iso = str(ts)
+        y = int(iso[0:4])
+        mo = int(iso[5:7])
+        d = int(iso[8:10])
+        hh = int(iso[11:13])
+        mi = int(iso[14:16])
+        s = int(iso[17:19])
+        epoch = calendar.timegm((y, mo, d, hh, mi, s, 0, 0, 0))
+    dh = hh + 6
+    if dh >= 24:
+        dh -= 24
+        dhaka = f"{_next_date_str(y, mo, d)} {dh:02d}:{mi:02d}:{s:02d}"
+    else:
+        dhaka = f"{y:04d}-{mo:02d}-{d:02d} {dh:02d}:{mi:02d}:{s:02d}"
+    return {"time": epoch, "datetime": dhaka, "H": h, "L": low,
+            "O": o, "C": c}
 
 
 class CandleDB:
@@ -268,15 +326,68 @@ class CandleDB:
             "SELECT ts, open, high, low, close FROM candles "
             "WHERE asset = ? AND ts >= ? AND ts < ? ORDER BY ts",
             (asset, utc_iso(start), utc_iso(end)))
-        out = []
+        return [_candle_from_row(ts, o, h, low, c)
+                for ts, o, h, low, c in cur.fetchall()]
+
+    def get_candles_multi(self, asset, dates):
+        """Candles for one asset over several FULL Dhaka dates.
+
+        Fix 28: ONE range query (earliest start .. latest end)
+        instead of one query per date, split back into per-date
+        lists in Python. Returns {date_str: [candles]} with one
+        entry per requested date (empty list when a date has no
+        candles) — the candle dicts are identical to get_candles().
+        Dates need not be contiguous; rows for unrequested dates
+        inside the range (gap days) are dropped.
+        """
+        asset = normalize_asset_name(asset)
+        dates = sorted(set(dates))
+        if not dates:
+            return {}
+        start, _ = dhaka_date_range_utc(dates[0])
+        _, end = dhaka_date_range_utc(dates[-1])
+        cur = self._execute(
+            "SELECT ts, open, high, low, close FROM candles "
+            "WHERE asset = ? AND ts >= ? AND ts < ? ORDER BY ts",
+            (asset, utc_iso(start), utc_iso(end)))
+        wanted = set(dates)
+        out = {d: [] for d in dates}
         for ts, o, h, low, c in cur.fetchall():
-            iso = _to_iso(ts)
-            dt_utc = datetime.strptime(iso, "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
-            out.append({
-                "time": int(dt_utc.timestamp()),
-                "datetime": _dhaka_str_from_utc_iso(iso),
-                "H": h, "L": low, "O": o, "C": c,
-            })
+            candle = _candle_from_row(ts, o, h, low, c)
+            d = candle["datetime"][:10]
+            if d in wanted:
+                out[d].append(candle)
+        return out
+
+    def get_candles_multi_assets(self, assets, dates):
+        """Candles for several assets over several FULL Dhaka dates.
+
+        Fix 28: ONE query for everything (the ALL-assets generation
+        used to run one query per (asset, date) — ~600 queries for
+        60 assets x 10 days). Returns {asset: {date_str: [candles]}}
+        with one entry per requested asset/date (empty lists when
+        there are no candles) — the candle dicts are identical to
+        get_candles().
+        """
+        assets = [normalize_asset_name(a) for a in assets]
+        dates = sorted(set(dates))
+        out = {a: {d: [] for d in dates} for a in assets}
+        if not assets or not dates:
+            return out
+        start, _ = dhaka_date_range_utc(dates[0])
+        _, end = dhaka_date_range_utc(dates[-1])
+        placeholders = ",".join("?" * len(assets))
+        cur = self._execute(
+            "SELECT asset, ts, open, high, low, close FROM candles "
+            f"WHERE asset IN ({placeholders}) AND ts >= ? AND ts < ? "
+            "ORDER BY asset, ts",
+            (*assets, utc_iso(start), utc_iso(end)))
+        wanted = set(dates)
+        for asset, ts, o, h, low, c in cur.fetchall():
+            candle = _candle_from_row(ts, o, h, low, c)
+            d = candle["datetime"][:10]
+            if d in wanted:
+                out[asset][d].append(candle)
         return out
 
     def get_candle(self, asset, date_str, hhmm):
@@ -294,16 +405,8 @@ class CandleDB:
             "SELECT ts, open, high, low, close FROM candles "
             "WHERE asset = ? AND ts >= ? AND ts < ? ORDER BY ts",
             (asset, utc_iso(start_utc), utc_iso(end_utc)))
-        out = []
-        for ts, o, h, low, c in cur.fetchall():
-            iso = _to_iso(ts)
-            dt_utc = datetime.strptime(iso, "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
-            out.append({
-                "time": int(dt_utc.timestamp()),
-                "datetime": _dhaka_str_from_utc_iso(iso),
-                "H": h, "L": low, "O": o, "C": c,
-            })
-        return out
+        return [_candle_from_row(ts, o, h, low, c)
+                for ts, o, h, low, c in cur.fetchall()]
 
     def count_candles(self, asset, date_str):
         """Candles stored for one asset on one FULL Dhaka date.
@@ -384,18 +487,26 @@ class CandleDB:
     def get_dates(self, asset=None):
         """Dhaka dates (full day) that have candles, sorted.
         A candle belongs to the Dhaka date of its Dhaka wall-clock time
-        (UTC ts + 6h)."""
+        (UTC ts + 6h).
+
+        Fix 28: SQL DISTINCT on the Dhaka date instead of fetching
+        EVERY timestamp and converting it in Python (the old code
+        took ~13 s on 864k rows just to answer "which 10 dates").
+        Same return values; the SQL is backend-conditional so it
+        works on both Postgres and SQLite.
+        """
+        if self.backend == "postgres":
+            sql = "SELECT DISTINCT DATE(ts + INTERVAL '6 hours') FROM candles"
+        else:
+            sql = "SELECT DISTINCT date(ts, '+6 hours') FROM candles"
+        params = ()
         if asset:
             asset = normalize_asset_name(asset)
-            cur = self._execute(
-                "SELECT ts FROM candles WHERE asset = ? ORDER BY ts", (asset,))
-        else:
-            cur = self._execute("SELECT ts FROM candles ORDER BY ts")
-        dates = set()
-        for (ts,) in cur.fetchall():
-            iso = _to_iso(ts)
-            dates.add(_dhaka_str_from_utc_iso(iso)[:10])
-        return sorted(dates)
+            sql += " WHERE asset = ?"
+            params = (asset,)
+        sql += " ORDER BY 1"
+        cur = self._execute(sql, params)
+        return [str(row[0]) for row in cur.fetchall()]
 
     def has_date(self, date_str):
         """True when ANY candle exists on one FULL Dhaka date.

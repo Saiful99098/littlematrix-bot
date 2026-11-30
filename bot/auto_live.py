@@ -3,8 +3,8 @@
 The user picks one or more markets and turns it ON; the bot watches
 those markets live and sends a signal only when the analysis is
 strong (multi-day analysis + win-% threshold — the same four checks
-as AI Signal: EMA trend, RSI zone, last 3 candles, 5-day same-time
-history), NOT a signal every minute. Each signal carries a chart
+as AI Signal: EMA trend, RSI zone, last 3 candles, 8-day same-time
+history at the user's picked win% — Fix 31, 2026-11-30), NOT a signal every minute. Each signal carries a chart
 screenshot; the result follows within 5 seconds of the deciding
 candle's close (the loop wakes 5s past each minute), with a tick on
 the winning candle (profit) or a cross (loss). In MTG1 mode a
@@ -50,6 +50,11 @@ _CHART_CANDLES = 30
 _RESULT_WAIT_MINUTES = 3  # non-MTG: drop a pending signal this old
 _RESULT_WAIT_MTG1_MINUTES = 4  # MTG1 decides a minute later
 _SUMMARY_SIGNALS = 5  # send a summary after this many completed signals
+# Fix 31 (2026-11-30): Auto Live checks the past 8 days of data
+# (not 5) and requires the history win rate to clear the user's
+# picked % (default 85) — in addition to the 4-of-4 checks.
+AUTO_LIVE_HISTORY_DAYS = 8
+AUTO_LIVE_DEFAULT_MIN_WR = 0.85
 
 
 def _load_pending(db):
@@ -648,7 +653,16 @@ async def _auto_live_tick(bot, db, now_fn=None):
             # (This also dedupes the same minute after a restart.)
             continue
         try:
-            direction, checks, n = ai_next_signal(db, asset, now=now)
+            # Fix 31 (2026-11-30): 8 days of history, and the
+            # history win rate must clear the user's picked %
+            # (default 85) — on top of the 4-of-4 checks.
+            try:
+                min_wr = users_db.get_auto_min_wr(uid) / 100.0
+            except Exception:
+                min_wr = AUTO_LIVE_DEFAULT_MIN_WR
+            direction, checks, n = ai_next_signal(
+                db, asset, now=now, history_days=AUTO_LIVE_HISTORY_DAYS,
+                min_history_wr=min_wr)
         except Exception as exc:
             logger.warning("auto live: analysis for %s failed: %s", asset, exc)
             continue

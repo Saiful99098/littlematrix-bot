@@ -189,6 +189,25 @@ def _ensure_auto_mtg1_column():
         pass  # a failed migration must never break the bot
 
 
+def _ensure_auto_min_wr_column():
+    """Add the Live Auto Signal minimum history win% column to a
+    users table created before it existed (Fix 31, 2026-11-30).
+    Same tolerant pattern as auto_mtg1: a migration failure must
+    never break the bot. Stored as an integer percent (75/85/95),
+    default 85."""
+    try:
+        if _backend() == "postgres":
+            _execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS auto_min_wr INTEGER NOT NULL DEFAULT 85")
+        else:
+            try:
+                _execute("ALTER TABLE users ADD COLUMN auto_min_wr INTEGER NOT NULL DEFAULT 85")
+            except sqlite3.OperationalError as exc:
+                if "duplicate column" not in str(exc):
+                    raise
+    except Exception:
+        pass  # a failed migration must never break the bot
+
+
 def _ensure_matrix_coins_column():
     """Add the MATRIX coin balance column to a users table created
     before referrals existed. Same tolerant pattern as last_seen:
@@ -246,6 +265,7 @@ def _connect():
     _ensure_matrix_coins_column()
     _ensure_auto_asset_column()
     _ensure_auto_mtg1_column()
+    _ensure_auto_min_wr_column()
     _ensure_menu_started_at_column()
     _ensure_premium_days_column()
     return _CONN
@@ -509,6 +529,43 @@ def get_auto_mtg1(telegram_id):
         return bool(row[0]) if row else False
     except Exception:
         return False
+
+
+# Live Auto Signal minimum history win% (Fix 31, 2026-11-30):
+# the % the user picks on the Auto Live dashboard (75 / 85 / 95).
+AUTO_MIN_WR_OPTIONS = (75, 85, 95)
+AUTO_MIN_WR_DEFAULT = 85
+
+
+def set_auto_min_wr(telegram_id, pct):
+    """Store a user's Live Auto Signal minimum win% (75, 85 or 95).
+    Anything else stores the default 85. The column is added by
+    _ensure_auto_min_wr_column."""
+    try:
+        pct = int(pct)
+    except (TypeError, ValueError):
+        pct = AUTO_MIN_WR_DEFAULT
+    if pct not in AUTO_MIN_WR_OPTIONS:
+        pct = AUTO_MIN_WR_DEFAULT
+    get_or_create_user(telegram_id)
+    _execute("UPDATE users SET auto_min_wr=? WHERE telegram_id=?",
+             (pct, telegram_id))
+
+
+def get_auto_min_wr(telegram_id):
+    """A user's Live Auto Signal minimum win% (75, 85 or 95) —
+    85 when nothing is stored, the row is missing, or the stored
+    value is not one of the options."""
+    try:
+        cur = _execute("SELECT auto_min_wr FROM users WHERE telegram_id=?",
+                       (telegram_id,))
+        row = cur.fetchone()
+        if not row or row[0] is None:
+            return AUTO_MIN_WR_DEFAULT
+        pct = int(row[0])
+        return pct if pct in AUTO_MIN_WR_OPTIONS else AUTO_MIN_WR_DEFAULT
+    except Exception:
+        return AUTO_MIN_WR_DEFAULT
 
 
 def set_menu_started_at(telegram_id, ts):

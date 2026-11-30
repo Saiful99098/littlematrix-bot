@@ -112,9 +112,9 @@ def pe(name):
 # python-telegram-bot 22.7+). Keys are button names, values are REAL
 # custom_emoji_id strings fetched with getStickerSet (never invented).
 # A button is listed here ONLY when its Unicode emoji has a matching
-# custom emoji in the owner's packs. All 21 main-menu buttons now have
-# icons (the last 6 — Market Live, OTC Board, News Desk, Timezone,
-# Signal Filter, My Status — were added from Decoration_Pack2,
+# custom emoji in the owner's packs. All 17 main-menu buttons now have
+# icons (the last 6 — Market Live, OTC Board, Timezone,
+# Backtest Lab, My Status — were added from Decoration_Pack2,
 # NewsEmoji and ZEROX_660_by_TgEmodziBot).
 # Pack source is noted per button.
 # ---------------------------------------------------------------------------
@@ -138,17 +138,11 @@ BUTTON_ICONS = {
     "backtest": "5794242604103110904",
     # 📈 Trend Scan — NewsEmoji
     "trend": "5244837092042750681",
-    # 📣 News Desk — ZEROX_660_by_TgEmodziBot (megaphone/announcement fits)
-    "news": "6267129592998270736",
-    # 🔄 Swap C/P — VariousAnimations9
-    "swap": "5017470156276761427",
     # ✏️ Signal Formatter — NewsEmoji
     "formatter": "5395444784611480792",
     # ⏰ Timezone — ZEROX_660_by_TgEmodziBot (alarm clock/time fits)
     "timezone": "6285240160120477644",
-    # 🔤 Font Lab — QUOTEX_VIP_SIGNAL1_by_TgEmodziBot
-    "font": "6276282026572124702",
-    # ⚙️ Signal Filter — NewsEmoji (gear/settings fits; NOT 🔍,
+    # ⚙️ Auto Live Min Win % — NewsEmoji (gear/settings fits; NOT 🔍,
     # that emoji is already the Check Signals button icon)
     "filter": "5341715473882955310",
     # 😎 My Status — ZEROX_660_by_TgEmodziBot (cool face/profile fits)

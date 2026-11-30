@@ -81,7 +81,7 @@ def test_usage_round_trip():
         assert database.increment_usage(123, "ai_signal", today, 5) == 7
         assert database.get_usage(123, "ai_signal", today) == 7
         # A different feature / day is a separate counter.
-        assert database.get_usage(123, "news", today) == 0
+        assert database.get_usage(123, "formatter", today) == 0
         assert database.get_usage(123, "ai_signal", "2026-11-27") == 0
     finally:
         restore()
@@ -102,10 +102,10 @@ def test_free_feature_allowed():
         assert database.get_usage(123, "ai_signal", today) == 3
         assert handlers._free_feature_allowed(123, "ai_signal") is False
         # A different feature is untouched.
-        assert handlers._free_feature_allowed(123, "news") is True
-        handlers._free_feature_use(123, "news")
-        assert database.get_usage(123, "news", today) == 1
-        assert handlers._free_feature_allowed(123, "news") is True
+        assert handlers._free_feature_allowed(123, "backtest") is True
+        handlers._free_feature_use(123, "backtest")
+        assert database.get_usage(123, "backtest", today) == 1
+        assert handlers._free_feature_allowed(123, "backtest") is True
         # Premium: unlimited, and uses are never counted.
         database.grant_premium(124, days=30)
         for _ in range(5):
@@ -206,8 +206,10 @@ def test_premium_plan_days():
 
 
 def test_today_limits_text():
-    """e) My Status limits block: free user sees all 10 features
-    (used/3) + Auto Live minutes (used/30); premium gets ""."""
+    """e) My Status limits block: free user sees all 7 features
+    (used/3) + Auto Live minutes (used/30); premium gets ""."
+    (Fix 32: three removed features are gone, so the block lists
+    7 — the Backtest Lab entry is the renamed filter.)"""
     import bot.handlers as handlers
     restore = _setup_users()
     try:
@@ -217,8 +219,7 @@ def test_today_limits_text():
         assert text.startswith("Today's limits:"), text
         for label in ("AI Signal", "Market Live", "Payouts",
                       "Candle Scan", "Trend Scan", "Backtest Lab",
-                      "News Desk", "Swap C/P", "Signal Formatter",
-                      "Signal Filter"):
+                      "Signal Formatter"):
             assert f"{label}: 0/3 used" in text, (label, text)
         assert "Auto Live: 0/30 min used" in text, text
         # After some uses the numbers move.
@@ -228,7 +229,6 @@ def test_today_limits_text():
         text = handlers._today_limits_text(123)
         assert "AI Signal: 2/3 used" in text, text
         assert "Auto Live: 5/30 min used" in text, text
-        assert "News Desk: 0/3 used" in text, text
         # Premium: no block at all (unlimited).
         database.grant_premium(124, days=30)
         assert handlers._today_limits_text(124) == ""
@@ -255,7 +255,7 @@ def test_admin_has_no_limits():
             handlers._free_feature_use(999, "ai_signal")
         assert database.get_usage(999, "ai_signal", today) == 0
         assert handlers._free_feature_allowed(999, "ai_signal") is True
-        assert handlers._free_feature_allowed(999, "news") is True
+        assert handlers._free_feature_allowed(999, "backtest") is True
         # And My Status shows no limits block for the owner.
         assert handlers._today_limits_text(999) == ""
         # A non-admin free user is still limited (sanity check).

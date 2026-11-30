@@ -44,7 +44,6 @@ from .filters import (
     parse_line,
     progress_bar,
 )
-from .news import events_for_dhaka_dates
 from .premium_emoji import BUTTON_ICONS, pe
 from .signal_engine import (
     ai_next_signal,
@@ -56,9 +55,8 @@ from .signal_engine import (
     ema,
     format_signals_list,
     generate_futures_signals,
-    generate_futures_signals_from_db,
     generate_prev_minute_signals,
-    generate_prev_minute_signals_from_db,
+    load_days_for_assets,
     load_days_from_db,
     load_json_candles,
     majority_vote,
@@ -66,12 +64,12 @@ from .signal_engine import (
     rsi,
     trend_direction,
 )
-from .text_tools import convert_timezone, format_signal_list, formatter, swap_call_put, text_font
+from .text_tools import convert_timezone, format_signal_list
 
 # Premium animated warning (CARDERS pack) — a <tg-emoji> tag, so every
 # send site that includes DISCLAIMER must pass parse_mode="HTML"
-# (all 7 sites do: start, menu_market, menu_about, _run_futures x2
-# via _html_mode, _run_ai_signal, _run_backtest).
+# (start, menu_market, menu_about, _run_futures x2 via
+# _html_mode, _run_ai_signal).
 DISCLAIMER = f"{pe('warning')} No signal guarantees profit. Signals are based on past patterns."
 CONTACT_LINE = f"{pe('message')} Contact for more: <a href=\"https://t.me/LittleMatrix\">@LittleMatrix</a>"
 
@@ -115,7 +113,7 @@ def _url_btn(text, url, icon=None):
 PREMIUM_PLANS = [(2, 1), (3, 5), (15, 15), (20, 30)]
 
 
-# Main menu: all 21 buttons carry a premium icon; their text is
+# Main menu: all 17 buttons carry a premium icon; their text is
 # plain (premium-only, per the owner). If an icon does not render
 # (old client / old library), the button still shows its text.
 MAIN_MENU = [
@@ -128,12 +126,8 @@ MAIN_MENU = [
     [_btn("Candle Scan", "menu_counter", icon="counter"),
      _btn("Backtest Lab", "menu_backtest", icon="backtest")],
     [_btn("Trend Scan", "menu_trend", icon="trend"),
-     _btn("News Desk", "menu_news", icon="news")],
-    [_btn("Swap C/P", "menu_swap", icon="swap"),
      _btn("Signal Formatter", "menu_formatter", icon="formatter")],
     [_btn("Timezone", "menu_timezone", icon="timezone"),
-     _btn("Font Lab", "menu_font", icon="font")],
-    [_btn("Signal Filter", "menu_filter", icon="filter"),
      _btn("My Status", "menu_status", icon="status")],
     [_btn("About", "menu_about", icon="about"),
      _btn("Auto Signals", "menu_autolive", icon="autolive")],
@@ -234,8 +228,7 @@ def _bot_off_keyboard():
 # Auto Live has its own 30-minutes-a-day budget, enforced in the
 # auto-live loop (bot/auto_live.py), not here.
 _LIMITED_FEATURES = {"ai_signal", "market_live", "payouts",
-                     "candle_scan", "trend_scan", "backtest", "news",
-                     "swap", "formatter", "filter"}
+                     "candle_scan", "trend_scan", "backtest", "formatter"}
 
 # Display order + labels for the My Status "Today's limits" block
 # (the owner, 2026-11-28).
@@ -245,10 +238,7 @@ _LIMIT_LABELS = [("ai_signal", "AI Signal"),
                  ("candle_scan", "Candle Scan"),
                  ("trend_scan", "Trend Scan"),
                  ("backtest", "Backtest Lab"),
-                 ("news", "News Desk"),
-                 ("swap", "Swap C/P"),
-                 ("formatter", "Signal Formatter"),
-                 ("filter", "Signal Filter")]
+                 ("formatter", "Signal Formatter")]
 
 
 def _today_limits_text(user_id):
@@ -924,10 +914,13 @@ async def _show_autolive_menu(query, context, uid):
     the explainer paragraph is gone, MTG1/Non-MTG and (owner only)
     Send to Channel are toggle buttons, and Back cancels any pending
     results. The Signals line shows progress toward the automatic
-    5-signal summary."""
+    5-signal summary. Fix 31 (2026-11-30): a Min Win % button shows
+    the picked minimum history win% (75/85/95, default 85) and
+    opens the % picker."""
     on = database.is_auto_subscriber(uid)
     assets = database.get_auto_assets(uid)
     mtg1 = database.get_auto_mtg1(uid)
+    min_wr = database.get_auto_min_wr(uid)
     try:
         db = _db()
     except Exception:
@@ -946,6 +939,8 @@ async def _show_autolive_menu(query, context, uid):
         kb.append([_btn("Pick markets", "autolive_pick", icon="asset")])
     kb.append([_btn(f"Mode: {'MTG1' if mtg1 else 'Non-MTG'}",
                     "autolive_mtg", icon="mtg")])
+    kb.append([_btn(f"Min Win: {min_wr}%", "autolive_pct",
+                    icon="filter")])
     if _is_admin(uid):
         try:
             n_on, _n_total = auto_live.signal_channels_summary(db)
@@ -962,6 +957,26 @@ async def _show_autolive_menu(query, context, uid):
         f"{status_icon} Status: {'ON' if on else 'OFF'}\n"
         f"{market_line}\n"
         f"{pe('diamond')} Signals: {done}/5",
+        reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
+
+
+async def _show_autolive_pct_menu(query, context, uid):
+    """Min Win % picker for Live Auto Signal (Fix 31, 2026-11-30):
+    the history win rate a signal needs, on top of the 4-of-4
+    checks — 75 / 85 / 95, default 85. The currently selected
+    option carries the premium check icon (the same selected-mark
+    the market picker uses); tapping an option stores it and
+    returns to the dashboard."""
+    current = database.get_auto_min_wr(uid)
+    kb = [[_btn(f"{pct}%", f"autolive_pct_{pct}",
+                icon="check" if pct == current else None)
+           for pct in database.AUTO_MIN_WR_OPTIONS]]
+    kb.append([_btn("Back", "menu_autolive", icon="back")])
+    await query.edit_message_text(
+        f"{pe('bell')} Auto Live Signal — Min Win %\n{DIVIDER}\n"
+        "Signals need at least this history win rate "
+        "(past 8 days, same time).\n"
+        f"Current: {current}%",
         reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
 
 
@@ -1294,7 +1309,7 @@ def _join_gate_text():
 
 
 # ---------------------------------------------------------------------------
-# DB-backed analysis tools (AI Signal / Candle Scan / Trend Scan / Backtest)
+# DB-backed analysis tools (AI Signal / Candle Scan / Trend Scan)
 # ---------------------------------------------------------------------------
 def _default_analysis_asset():
     """Asset for the one-tap analysis tools: BTCUSD-OTC first (most
@@ -2124,85 +2139,32 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _run_market(query, assets, context)
         return
     if data == "menu_backtest":
-        # Backtest Lab takes its inputs by hand (the owner,
-        # 2026-11-28): asset, date, time window, then days.
-        context.user_data["flow"] = "backtest_asset"
+        # Backtest Lab (Fix 32, 2026-11-30): this IS the old Signal
+        # Filter, renamed — the old hand-typed Backtest Lab is gone.
+        # The list's assets are analysed from the DB (win % + trend
+        # + Blackout/Whiteout), days and % are asked, and only the
+        # signals that pass are kept.
+        context.user_data["flow"] = "backtest_list"
         await query.edit_message_text(
-            f"{pe('chart')}{pe('diamond')} Backtest Lab {pe('chart')}\n"
-            f"{DIVIDER}\n\n"
-            "Send the asset name, like BTCUSD-OTC or EURUSD-OTC.",
-            reply_markup=back_keyboard(), parse_mode="HTML")
-        return
-    if data == "backtest_date_yesterday":
-        # Backtest Lab step 2 shortcut: test yesterday.
-        context.user_data["backtest_date"] = _yesterday_date_str()
-        context.user_data["flow"] = "backtest_time"
-        await query.edit_message_text(
-            f"{pe('diamond')} Backtest Lab — {_yesterday_date_str()} {pe('chart')}\n"
-            f"{DIVIDER}\n\n"
-            "Which time window? Send start and end like this:\n"
-            "09:00 10:59",
+            f"{pe('chart')}{pe('diamond')} Backtest Lab {pe('search')}\n\n"
+            "Send the signal list to filter. Each line looks like:\n"
+            "BTCUSD-OTC,09:02 M1 CALL",
             reply_markup=back_keyboard(), parse_mode="HTML")
         return
     if data.startswith("backtest_days_"):
-        # Backtest Lab step 4: the training days, then run it.
+        # Days chosen: now ask for the win-% threshold.
         try:
-            days = int(data[len("backtest_days_"):])
+            days = int(data.rsplit("_", 1)[1])
         except ValueError:
-            return
-        asset = context.user_data.get("backtest_asset")
-        date_str = context.user_data.get("backtest_date")
-        start = context.user_data.get("backtest_start", "09:00")
-        end = context.user_data.get("backtest_end", "10:59")
-        if not asset or not date_str:
-            await query.edit_message_text(
-                f"{pe('warning')} The backtest inputs are missing — "
-                "open Backtest Lab again from the menu.",
-                reply_markup=back_keyboard(), parse_mode="HTML")
-            return
-        if not _free_feature_allowed(user.id, "backtest"):
-            await query.edit_message_text(
-                _limit_text(), reply_markup=_limit_keyboard(),
-                parse_mode="HTML")
-            return
-        _free_feature_use(user.id, "backtest")
-        # Backtest Lab step 5 (the owner, 2026-11-29): MTG1 or
-        # Non-MTG — the backtest runs in the chosen mode.
+            days = 3
         context.user_data["backtest_days"] = days
-        kb = [[_btn("MTG1", "backtest_mtg1", icon="mtg"),
-               _btn("Non-MTG", "backtest_nonmtg", icon="nomtg")],
-              [_btn("Back", "menu_main", icon="back")]]
+        context.user_data["flow"] = "backtest_pct"
         await query.edit_message_text(
-            f"{pe('diamond')} Backtest Lab — MTG1 or Non-MTG? {pe('chart')}\n"
-            "MTG1 checks the next minute too when the M1 minute loses; "
-            "Non-MTG checks the M1 minute only.",
-            reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
-        return
-    if data in ("backtest_mtg1", "backtest_nonmtg"):
-        # Backtest Lab step 6: run it in the chosen mode.
-        asset = context.user_data.get("backtest_asset")
-        date_str = context.user_data.get("backtest_date")
-        start = context.user_data.get("backtest_start", "09:00")
-        end = context.user_data.get("backtest_end", "10:59")
-        days = context.user_data.get("backtest_days", 2)
-        if not asset or not date_str:
-            await query.edit_message_text(
-                f"{pe('warning')} The backtest inputs are missing — "
-                "open Backtest Lab again from the menu.",
-                reply_markup=back_keyboard(), parse_mode="HTML")
-            return
-        await _run_backtest(query, asset=asset, date_str=date_str,
-                            start=start, end=end, days=days,
-                            with_mtg1=(data == "backtest_mtg1"))
-        return
-    if data == "menu_news":
-        if not _free_feature_allowed(user.id, "news"):
-            await query.edit_message_text(
-                _limit_text(), reply_markup=_limit_keyboard(),
-                parse_mode="HTML")
-            return
-        _free_feature_use(user.id, "news")
-        await _run_news(query)
+            f"{pe('chart')}{pe('diamond')} Backtest Lab — {days} day(s) {pe('search')}\n\n"
+            "Now send the minimum win rate % to keep (70-100).\n"
+            "Example: 70 means only signals that won 70% or more "
+            "of the past days are kept.",
+            reply_markup=back_keyboard(), parse_mode="HTML")
         return
     if data == "menu_formatter":
         context.user_data["flow"] = "formatter"
@@ -2213,52 +2175,10 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "USDMXN_otc,09:02 M1 CALL -> USDMXN-OTC,09:02 M1 CALL",
             reply_markup=back_keyboard(), parse_mode="HTML")
         return
-    if data == "menu_swap":
-        context.user_data["flow"] = "swap"
-        await query.edit_message_text(
-            f"{pe('refresh')} Swap C/P — send a signal list and I will swap CALL and PUT.",
-            reply_markup=back_keyboard(), parse_mode="HTML")
-        return
     if data == "menu_timezone":
         context.user_data["flow"] = "timezone"
         await query.edit_message_text(
             f"{pe('pin')} Timezone — send a time (HH:MM). I will convert it from UTC+6 to UTC+0.",
-            reply_markup=back_keyboard(), parse_mode="HTML")
-        return
-    if data == "menu_font":
-        context.user_data["flow"] = "font"
-        await query.edit_message_text(
-            f"{pe('sparkle')} Text Font — send some text and I will make it bold.",
-            reply_markup=back_keyboard(), parse_mode="HTML")
-        return
-    if data == "menu_filter":
-        # Signal Filter, rebuilt (the owner, 2026-11-28): the old
-        # Aston/Newexe filter is gone. The list's assets are analysed
-        # from the DB (win % + trend + Blackout/Whiteout), days and %
-        # are asked, and only the signals that pass are kept.
-        context.user_data["flow"] = "filter_list"
-        await query.edit_message_text(
-            f"{pe('chart')}{pe('diamond')} Signal Filter {pe('search')}\n\n"
-            "Send the signal list to filter. Each line looks like:\n"
-            "BTCUSD-OTC,09:02 M1 CALL\n\n"
-            "I will check every line against the database — win % over "
-            "the past days, the trend, and Blackout/Whiteout — and keep "
-            "only the strong ones.",
-            reply_markup=back_keyboard(), parse_mode="HTML")
-        return
-    if data.startswith("filter_days_"):
-        # Days chosen: now ask for the win-% threshold.
-        try:
-            days = int(data.rsplit("_", 1)[1])
-        except ValueError:
-            days = 3
-        context.user_data["filter_days"] = days
-        context.user_data["flow"] = "filter_pct"
-        await query.edit_message_text(
-            f"{pe('chart')}{pe('diamond')} Signal Filter — {days} day(s) {pe('search')}\n\n"
-            "Now send the minimum win rate % to keep (70-100).\n"
-            "Example: 70 means only signals that won 70% or more "
-            "of the past days are kept.",
             reply_markup=back_keyboard(), parse_mode="HTML")
         return
     if data == "menu_status":
@@ -2376,6 +2296,21 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # result logic uses the mode that was chosen when the signal
         # was sent.
         database.set_auto_mtg1(user.id, not database.get_auto_mtg1(user.id))
+        await _show_autolive_menu(query, context, user.id)
+        return
+    if data == "autolive_pct":
+        # Min Win % picker (Fix 31, 2026-11-30): 75 / 85 / 95.
+        await _show_autolive_pct_menu(query, context, user.id)
+        return
+    if data.startswith("autolive_pct_"):
+        # A % was picked: store it (invalid values fall back to
+        # 85 in set_auto_min_wr) and return to the dashboard,
+        # which now shows the selected %.
+        try:
+            pct = int(data[len("autolive_pct_"):])
+        except ValueError:
+            return
+        database.set_auto_min_wr(user.id, pct)
         await _show_autolive_menu(query, context, user.id)
         return
     if data == "autolive_channels":
@@ -2698,8 +2633,110 @@ async def _send_futures_chunks(editor, chat_id, context, texts, first_markup):
             pass
 
 
+def _filter_win_rate(signals, min_wr, days_data_by_asset=None,
+                     is_bw=False):
+    """Fix 30 — Backtest Lab (filter) win% check on FS candidate signals.
+
+    Keeps only signals whose win rate over the SELECTED days is >=
+    the TYPED win% (min_wr). Returns (kept, removed_count). Applied
+    AFTER the per-hour round-robin (Fix 24), so the hour
+    distribution is preserved and only sub-threshold signals are
+    removed — sparse-hour fills below the typed % are dropped too
+    (the owner accepts fewer signals for higher accuracy).
+
+    OTC / Real Market: the engine's already-computed win_rate IS
+    the Filter's win% — the majority vote over the selected days
+    at the same HH:MM (DOJI days excluded) — so the dict value is
+    used directly. No filter_one_line call per signal: that does
+    per-candle DB queries and would undo Fix 28's speed work.
+
+    Blackout / Whiteout: the T-1 engine's dict win_rate does NOT
+    mean the same thing — it is the consistency of the T-1 votes
+    (how many days the T-1 candle pointed the same way), not how
+    often the T candle itself went in the signal direction. So
+    for BW modes the win% is recomputed here from the preloaded
+    days data (the same definition as filters._win_rate_and_pattern:
+    days with a non-DOJI T candle whose direction matches the
+    signal direction, divided by the voting days). A signal with
+    no voting T day is dropped (no evidence, like the Filter's
+    "no data"). The BW direction logic itself (against / with the
+    T-1 trend) is untouched — this filter is added on top of it.
+    When no days data is given (live/sample branch, 1-day data),
+    the dict win_rate is used (1.0 there, so mostly a no-op)."""
+    if not is_bw or not days_data_by_asset:
+        kept = [s for s in signals if s.get("win_rate", 0.0) >= min_wr]
+        return kept, len(signals) - len(kept)
+    # BW: per-asset, per-day lookup of the T candle's direction.
+    lookups = {}
+    for asset, days_data in days_data_by_asset.items():
+        per_day = []
+        for day in days_data:
+            lookup = {}
+            for raw in day:
+                c = normalize_candle(raw)
+                if c["hhmm"]:
+                    lookup[c["hhmm"]] = candle_direction(c)
+            per_day.append(lookup)
+        lookups[asset] = per_day
+    kept = []
+    for s in signals:
+        wins = votes = 0
+        for lookup in lookups.get(s["asset"], []):
+            d = lookup.get(s["hhmm"])
+            if d is None or d == "DOJI":
+                continue
+            votes += 1
+            if d == s["direction"]:
+                wins += 1
+        if votes and wins / votes >= min_wr:
+            kept.append(s)
+    return kept, len(signals) - len(kept)
+
+
+def _compute_futures_text_db_in_thread(user_data, start, end,
+                                       database_url, sqlite_path):
+    """Thread worker for the db-mode FS compute (Fix 27).
+
+    Runs on a worker thread via asyncio.to_thread: it opens its OWN
+    CandleDB connection (never the shared singleton — psycopg2 and
+    sqlite3 connections must not be shared across threads) and
+    closes it when done. `database_url` / `sqlite_path` are copied
+    from the singleton on the event loop, so this connects to the
+    exact same database."""
+    db = candles_db.CandleDB(database_url=database_url,
+                             sqlite_path=sqlite_path)
+    try:
+        return _compute_futures_text_db_sync(user_data, start, end, db)
+    finally:
+        db.close()
+
+
 async def _compute_futures_text_db(context, start, end):
     """FUTURES SIGNALS from the candle database (Render / db mode).
+
+    Fix 27: the compute is synchronous DB + CPU work that used to
+    run directly on the event loop, freezing every other user while
+    one generation ran. It now runs in a worker thread
+    (asyncio.to_thread) on its own DB connection, so the event loop
+    stays free for other users' buttons. Only a snapshot of this
+    user's user_data crosses into the thread (lists copied, so the
+    live dict can never be mutated under the compute); the
+    "Generating signals..." progress edits stay on the event loop
+    in the caller, before this starts."""
+    snapshot = {k: (list(v) if isinstance(v, list) else v)
+                for k, v in context.user_data.items()}
+    base = _db()
+    return await asyncio.to_thread(
+        _compute_futures_text_db_in_thread, snapshot, start, end,
+        base.database_url, base.sqlite_path)
+
+
+def _compute_futures_text_db_sync(user_data, start, end, db):
+    """Synchronous db-mode FS compute (worker-thread body).
+
+    `user_data` is a per-user snapshot (never the live dict),
+    `db` is a connection owned by this thread. No Telegram I/O
+    here, no shared mutable state — safe to run off the loop.
 
     No Quotex login anywhere in this function — every candle comes
     from the DB (backfill + batch collector). Single asset:
@@ -2714,16 +2751,15 @@ async def _compute_futures_text_db(context, start, end):
     WITHOUT a direction. The result follows the owner's template
     exactly: no Assets/Dates/Days line, no Time/Source line, no
     Signals-count line, no disclaimer, no Generated line."""
-    asset = context.user_data.get("fs_asset", "USDMXN_otc")
+    asset = user_data.get("fs_asset", "USDMXN_otc")
     if isinstance(asset, list) and len(asset) == 1:
         # One picked asset behaves exactly like the old single pick
         # (no cross-asset filter — there is nothing to rank across).
         asset = asset[0]
-    days = context.user_data.get("fs_days", 1)
-    mode = context.user_data.get("fs_mode", "OTC FS")
-    pct = context.user_data.get("fs_pct", 70)
+    days = user_data.get("fs_days", 1)
+    mode = user_data.get("fs_mode", "OTC FS")
+    pct = user_data.get("fs_pct", 70)
     min_wr = pct / 100.0
-    db = _db()
     today = _today_date_str()
     date_dot = dot_date(today)
     is_bw = mode in ("BLACKOUT FS", "WHITEOUT FS")
@@ -2737,14 +2773,22 @@ async def _compute_futures_text_db(context, start, end):
     # (wr defaults to min_wr).
     floor_wr = max(pct - 20, 60) / 100.0
 
-    def _gen(a, dates, wr=None):
+    def _gen(a, dates, wr=None, days_data=None):
+        """Generate for one asset. `days_data` is preloaded candles
+        (Fix 28: the multi-asset path loads all assets in ONE query
+        and passes each asset's days in); when None the days are
+        loaded here (one batched query — see load_days_from_db).
+        The pure engine functions are used either way, so the
+        signals are identical to the old _from_db calls."""
         if wr is None:
             wr = min_wr
+        if days_data is None:
+            days_data = load_days_from_db(db, a, dates)
         if is_bw:
-            return generate_prev_minute_signals_from_db(
-                db, a, dates, start, end, mode=bw_mode, min_win_rate=wr)
-        return generate_futures_signals_from_db(
-            db, a, dates, start, end, min_win_rate=wr, apply_gap=False)
+            return generate_prev_minute_signals(
+                days_data, a, start, end, mode=bw_mode, min_win_rate=wr)
+        return generate_futures_signals(
+            days_data, a, start, end, min_win_rate=wr, apply_gap=False)
 
     # Multi-asset selection: a list of assets, or "ALL" for every asset
     # in this mode. Both go through the cross-asset filter (Fix 24:
@@ -2766,9 +2810,13 @@ async def _compute_futures_text_db(context, start, end):
         all_dates = db.get_dates()
         completed = [d for d in all_dates if d < today] or all_dates
         dates = completed[-days:]
+        # Fix 28: load every asset's days in ONE query instead of
+        # one query per (asset, date).
+        all_days = load_days_for_assets(db, db_assets, dates)
         all_signals = []
         for a in db_assets:
-            all_signals.extend(_gen(a, dates, floor_wr))
+            all_signals.extend(_gen(a, dates, floor_wr,
+                                    days_data=all_days[a]))
         if not all_signals:
             return (f"{pe('cross')} No signals found after the filter.\n"
                     "Try another window, or wait for the next collection run.")
@@ -2779,6 +2827,15 @@ async def _compute_futures_text_db(context, start, end):
         kept = cross_asset_filter(all_signals, min_win_rate=min_wr,
                                   apply_gap=True, min_per_hour=3,
                                   floor_win_rate=floor_wr)
+        # Fix 30: Backtest Lab filter win% check on top (after the
+        # round-robin, so the hour distribution is preserved).
+        # Sparse-hour fills below the typed % are dropped here.
+        kept, _removed = _filter_win_rate(
+            kept, min_wr,
+            all_days if is_bw else None, is_bw)
+        if not kept:
+            return (f"{pe('cross')} No signals found after the filter.\n"
+                    "Try another window, or wait for the next collection run.")
         lines = [f"<code>{ln}</code>" for ln in
                  format_signals_list(kept, show_direction=not is_bw)]
         return _join_futures_text(
@@ -2790,7 +2847,13 @@ async def _compute_futures_text_db(context, start, end):
         return (f"{pe('cross')} No candles for {display_asset(asset)} in the database yet.\n"
                 "The backfill collects the last 5 days first. "
                 "Please try again in a bit.")
-    signals = _gen(asset, dates)
+    # Fix 30: load the days once so the BW win% recomputation can
+    # reuse the same preloaded data (no extra DB query).
+    single_days = load_days_from_db(db, asset, dates)
+    signals = _gen(asset, dates, days_data=single_days)
+    signals, _removed = _filter_win_rate(
+        signals, min_wr,
+        {asset: single_days} if is_bw else None, is_bw)
     lines = [f"<code>{ln}</code>" for ln in
              format_signals_list(signals, show_direction=not is_bw)]
     if not lines:
@@ -2900,6 +2963,14 @@ async def _compute_futures_text(context, start, end):
             kept = cross_asset_filter(all_signals, min_win_rate=min_wr,
                                       apply_gap=True, min_per_hour=3,
                                       floor_win_rate=floor_wr)
+            # Fix 30: Backtest Lab filter win% check on top (after the
+            # round-robin). 1-day live data has win_rate 1.0, so
+            # this is mostly a no-op here — it keeps behaviour
+            # consistent with the db branch.
+            kept, _removed = _filter_win_rate(kept, min_wr)
+            if not kept:
+                return (f"{pe('cross')} No signals found after the filter.\n"
+                        "Try another window, or wait for the next collection run.")
             lines = [f"<code>{ln}</code>" for ln in
                      format_signals_list(kept, show_direction=not is_bw)]
             return _join_futures_text(
@@ -2915,6 +2986,9 @@ async def _compute_futures_text(context, start, end):
     day_candles = [c for c in candles
                    if c.get("datetime", "").startswith(eff_date)]
     signals = _gen_one(asset, day_candles)
+    # Fix 30: Backtest Lab filter win% check on top (1-day live data has
+    # win_rate 1.0, so mostly a no-op — consistent with db mode).
+    signals, _removed = _filter_win_rate(signals, min_wr)
     lines = [f"<code>{ln}</code>" for ln in
              format_signals_list(signals, show_direction=not is_bw)]
     # If still 0, show diagnostics so the user can see WHY (not just "0").
@@ -3267,29 +3341,6 @@ async def _otc_loop(bot, chat_id, message_id, user_id):
         entry = _OTC_LOOP.get(user_id)
         if entry and entry.get("task") is asyncio.current_task():
             _OTC_LOOP.pop(user_id, None)
-
-
-async def _run_news(query):
-    """News Desk: today + tomorrow's High/Medium impact events from
-    the ForexFactory calendar (cached 1h, times converted to Dhaka)."""
-    today = _today_date_str()
-    tomorrow = (datetime.strptime(today, "%Y-%m-%d")
-                + timedelta(days=1)).strftime("%Y-%m-%d")
-    events = events_for_dhaka_dates({today, tomorrow})
-    if events is None:
-        text = (f"{pe('bell')}{pe('diamond')} Blue Fish Prime News\n"
-                "News feed unavailable right now — try again later.")
-    elif not events:
-        text = (f"{pe('bell')}{pe('diamond')} Blue Fish Prime News\n"
-                "No High/Medium impact events today or tomorrow.")
-    else:
-        lines = []
-        for ev in events[:20]:
-            when = ev["dhaka"][5:16] if ev["dhaka"] else f"{ev['date']} {ev['time']}"
-            lines.append(f"{ev['impact']} | {when} | {ev['country']} — {ev['title']}")
-        text = (f"{pe('bell')}{pe('diamond')} Blue Fish Prime News (Dhaka time)\n{DIVIDER}\n"
-                + "\n".join(lines))
-    await query.edit_message_text(text, reply_markup=back_keyboard(), parse_mode="HTML")
 
 
 async def _run_bot_status(query, context=None):
@@ -3755,83 +3806,6 @@ async def _run_trend(query, assets=None, context=None):
             context.user_data["trend_chart"] = new_last
 
 
-async def _run_backtest(query, asset=None, date_str=None,
-                      start="09:00", end="10:59", days=2, with_mtg1=False):
-    """Backtest Lab from the DB: signals for one test date + time
-    window, built from the `days` days BEFORE the test date
-    (majority vote), then checked against the test date's actual
-    candles. `with_mtg1` (the owner, 2026-11-29): MTG1 checks the
-    next minute too when the M1 minute loses; Non-MTG checks the M1
-    minute only — exactly like the CHECKER. Defaults (no arguments)
-    keep the old behaviour: yesterday 09:00-10:59, 2 training days,
-    the default asset, Non-MTG."""
-    try:
-        await query.edit_message_text(
-            f"{pe('hourglass')} Running backtest... {pe('chart')}", parse_mode="HTML")
-        await asyncio.sleep(0.6)
-    except Exception:
-        pass
-    if asset is None:
-        asset = _default_analysis_asset()
-    if asset is None:
-        await query.edit_message_text(
-            f"{pe('cross')} No candles in the database yet.\n"
-            "The backfill collects the last 5 days first.",
-            reply_markup=back_keyboard(), parse_mode="HTML")
-        return
-    db = _db()
-    today = _today_date_str()
-    test_date = date_str or (datetime.strptime(today, "%Y-%m-%d")
-                             - timedelta(days=1)).strftime("%Y-%m-%d")
-    all_dates = [d for d in db.get_dates() if d < today]
-    if test_date not in all_dates:
-        await query.edit_message_text(
-            f"{pe('cross')} No candles for {test_date} yet — the backtest "
-            "needs that day's full data. Try another date.",
-            reply_markup=back_keyboard(), parse_mode="HTML")
-        return
-    train = [d for d in all_dates if d < test_date][-days:]
-    if not train:
-        await query.edit_message_text(
-            f"{pe('cross')} Not enough history yet — the backtest needs "
-            f"at least 1 day before {test_date}.",
-            reply_markup=back_keyboard(), parse_mode="HTML")
-        return
-    signals = generate_futures_signals_from_db(db, asset, train, start, end)
-    lines = format_signals_list(signals)
-    if not lines:
-        await query.edit_message_text(
-            f"{pe('chart')}{pe('diamond')} BACKTEST LAB — {display_asset(asset)} {test_date} {start}-{end}\n"
-            f"{DIVIDER}\n"
-            f"{pe('chart')} Filtered signals: 0\n"
-            "The filter removed every signal for this window. Try another asset later.",
-            reply_markup=back_keyboard(), parse_mode="HTML")
-        return
-    lookup = build_lookup(db.get_candles(asset, test_date), asset)
-    results, summary = check_signals(lines, lookup, test_date,
-                                     with_mtg1=with_mtg1)
-    text = format_check_results(results, summary, header=False)
-    mode_label = "MTG1" if with_mtg1 else "Non-MTG"
-    full = (f"{pe('chart')}{pe('diamond')} BACKTEST LAB — {display_asset(asset)} {test_date} {start}-{end} ({mode_label})\n"
-            f"Signals built from {', '.join(train)} (majority vote), checked against {test_date}.\n"
-            f"{DIVIDER}\n{text}")
-    # The full list is always shown (the owner, 2026-11-27) — split
-    # instead of cut. In practice the backtest caps at ~12 signals,
-    # so this stays one message; the split is a safety net.
-    parts = split_message(full)
-    await query.edit_message_text(
-        parts[0],
-        reply_markup=back_keyboard() if len(parts) == 1 else None,
-        parse_mode="HTML")
-    if len(parts) > 1 and query.message is not None:
-        for i, part in enumerate(parts[1:], start=1):
-            await query.message.reply_text(
-                part,
-                reply_markup=(back_keyboard()
-                              if i == len(parts) - 1 else None),
-                parse_mode="HTML")
-
-
 def _checker_list_prompt(date_str, mode="OTC"):
     """Prompt text for pasting the signal list (after mode + MTG +
     date). Blackout/whiteout lines carry no direction — the example
@@ -3916,79 +3890,6 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Every text message counts as activity for the Admin Dashboard's
     # 'Online' count (last_seen is touched inside get_or_create_user).
     database.get_or_create_user(user.id, user.username or "")
-
-    if flow == "backtest_asset":
-        # Backtest Lab step 1: the asset, typed by hand. Next: the
-        # test date.
-        asset = candles_db.normalize_asset_name(text)
-        known = []
-        try:
-            known = _db().get_assets()
-        except Exception:
-            known = []
-        if not asset or (known and asset not in known):
-            await update.message.reply_text(
-                f"{pe('warning')} I do not have that asset. "
-                "Send a name like BTCUSD-OTC or EURUSD-OTC.",
-                reply_markup=back_keyboard(), parse_mode="HTML")
-            return  # keep the flow so the user can retry
-        context.user_data["backtest_asset"] = asset
-        context.user_data["flow"] = "backtest_date"
-        kb = [[_btn("Yesterday", "backtest_date_yesterday", icon="days")],
-              [_btn("Back", "menu_main", icon="back")]]
-        await update.message.reply_text(
-            f"{pe('diamond')} Backtest Lab — {display_asset(asset)} {pe('chart')}\n"
-            f"{DIVIDER}\n\n"
-            "Which date should I test? Send a date like 2026-11-25, "
-            "or tap Yesterday.",
-            reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
-        return
-
-    if flow == "backtest_date":
-        # Backtest Lab step 2: the test date (the day whose candles
-        # are checked). It must be a past date with candles.
-        parsed = parse_checker_date(text)
-        today = _today_date_str()
-        if parsed is None or parsed >= today:
-            await update.message.reply_text(
-                f"{pe('warning')} That date is not valid. Send a past "
-                "date like 2026-11-25, or tap Yesterday.",
-                reply_markup=back_keyboard(), parse_mode="HTML")
-            return  # keep the flow so the user can retry
-        context.user_data["backtest_date"] = parsed
-        context.user_data["flow"] = "backtest_time"
-        await update.message.reply_text(
-            f"{pe('diamond')} Backtest Lab — {parsed} {pe('chart')}\n"
-            f"{DIVIDER}\n\n"
-            "Which time window? Send start and end like this:\n"
-            "09:00 10:59",
-            reply_markup=back_keyboard(), parse_mode="HTML")
-        return
-
-    if flow == "backtest_time":
-        # Backtest Lab step 3: the time window. Next: the days
-        # (buttons 1/2/3/5).
-        parsed = parse_custom_time(text)
-        if parsed is None:
-            await update.message.reply_text(
-                f"{pe('warning')} That time is not valid. Please send start and end time like this:\n"
-                "09:00 10:59\n\nEnd time must be after start time.",
-                reply_markup=back_keyboard(), parse_mode="HTML")
-            return  # keep the flow so the user can retry
-        start, end = parsed
-        context.user_data["backtest_start"] = start
-        context.user_data["backtest_end"] = end
-        context.user_data["flow"] = None
-        kb = [[_btn("1 Day", "backtest_days_1", icon="days"),
-               _btn("2 Days", "backtest_days_2", icon="days"),
-               _btn("3 Days", "backtest_days_3", icon="days"),
-               _btn("5 Days", "backtest_days_5", icon="days")],
-              [_btn("Back", "menu_main", icon="back")]]
-        await update.message.reply_text(
-            f"{pe('diamond')} Backtest Lab — how many days of history should build the signals? {pe('chart')}\n"
-            "Signals are built from the days BEFORE the test date, at the same HH:MM.",
-            reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
-        return
 
     if flow == "ai_asset":
         # AI Signal takes the asset typed by hand (the owner,
@@ -4159,7 +4060,7 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["flow"] = None
         return
 
-    if flow == "filter_list":
+    if flow == "backtest_list":
         # The pasted signal list: parse each line, then ask how many
         # days of history to analyse.
         lines = [p for p in (parse_line(x) for x in text.splitlines()) if p]
@@ -4169,20 +4070,26 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "Send the list again — each line like "
                 "BTCUSD-OTC,09:02 M1 CALL.", parse_mode="HTML")
             return
-        context.user_data["filter_lines"] = lines
-        context.user_data["flow"] = "filter_days"
-        kb = [[_btn("1 Day", "filter_days_1", icon="days"),
-               _btn("2 Days", "filter_days_2", icon="days"),
-               _btn("3 Days", "filter_days_3", icon="days"),
-               _btn("5 Days", "filter_days_5", icon="days")],
+        context.user_data["backtest_lines"] = lines
+        context.user_data["flow"] = "backtest_days"
+        kb = [[_btn("1 Day", "backtest_days_1", icon="days"),
+               _btn("2 Days", "backtest_days_2", icon="days"),
+               _btn("3 Days", "backtest_days_3", icon="days"),
+               _btn("4 Days", "backtest_days_4", icon="days"),
+               _btn("5 Days", "backtest_days_5", icon="days")],
+              [_btn("6 Days", "backtest_days_6", icon="days"),
+               _btn("7 Days", "backtest_days_7", icon="days"),
+               _btn("8 Days", "backtest_days_8", icon="days"),
+               _btn("9 Days", "backtest_days_9", icon="days"),
+               _btn("10 Days", "backtest_days_10", icon="days")],
               [_btn("Back", "menu_main", icon="back")]]
         await update.message.reply_text(
-            f"{pe('chart')}{pe('diamond')} Signal Filter — {len(lines)} line(s) {pe('search')}\n\n"
+            f"{pe('chart')}{pe('diamond')} Backtest Lab — {len(lines)} line(s) {pe('search')}\n\n"
             "How many days of history should I analyse for each line?",
             reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
         return
 
-    if flow == "filter_pct":
+    if flow == "backtest_pct":
         # The minimum win-% threshold, then run the filter with a
         # download-style progress bar.
         pct = _parse_fs_pct(text)
@@ -4191,22 +4098,22 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"{pe('warning')} That % is not valid. Send a whole "
                 "number from 70 to 100.", parse_mode="HTML")
             return
-        lines = context.user_data.get("filter_lines", [])
-        days = context.user_data.get("filter_days", 3)
+        lines = context.user_data.get("backtest_lines", [])
+        days = context.user_data.get("backtest_days", 3)
         context.user_data["flow"] = None
         if not lines:
             await update.message.reply_text(
-                f"{pe('warning')} The list is gone — open Signal Filter "
+                f"{pe('warning')} The list is gone — open Backtest Lab "
                 "again and send the list.", parse_mode="HTML")
             return
-        # Free users get 3 Signal Filters a day (the owner,
+        # Free users get 3 Backtest Lab uses a day (the owner,
         # 2026-11-28) — counted only when the filter actually runs.
-        if not _free_feature_allowed(user.id, "filter"):
+        if not _free_feature_allowed(user.id, "backtest"):
             await update.message.reply_text(
                 _limit_text(), reply_markup=_limit_keyboard(),
                 parse_mode="HTML")
             return
-        _free_feature_use(user.id, "filter")
+        _free_feature_use(user.id, "backtest")
         working = await update.message.reply_text(
             f"{pe('search')} Filtering... {progress_bar(0)}",
             parse_mode="HTML")
@@ -4237,7 +4144,7 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                  "details": details}
         body = format_filter_result(kept, stats, days, pct)
         parts = split_message(
-            f"{pe('chart')}{pe('diamond')} Filter Results:\n{DIVIDER}\n\n"
+            f"{pe('chart')}{pe('diamond')} Backtest Lab Results:\n{DIVIDER}\n\n"
             f"<code>{body}</code>")
         await working.edit_text(parts[0], reply_markup=back_keyboard(),
                                 parse_mode="HTML")
@@ -4261,32 +4168,11 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["flow"] = None
         return
 
-    if flow == "swap":
-        if not _free_feature_allowed(user.id, "swap"):
-            context.user_data["flow"] = None
-            await update.message.reply_text(
-                _limit_text(), reply_markup=_limit_keyboard(),
-                parse_mode="HTML")
-            return
-        _free_feature_use(user.id, "swap")
-        await update.message.reply_text(
-            f"{pe('refresh')} Swap C/P:\n{html.escape(swap_call_put(text))}",
-            reply_markup=back_keyboard(), parse_mode="HTML")
-        context.user_data["flow"] = None
-        return
-
     if flow == "timezone":
         hhmm = text.strip()[:5]
         await update.message.reply_text(
             f"{pe('pin')} {html.escape(hhmm)} UTC+6 → UTC+0: "
             f"{html.escape(convert_timezone(hhmm, 6, 0))}",
-            reply_markup=back_keyboard(), parse_mode="HTML")
-        context.user_data["flow"] = None
-        return
-
-    if flow == "font":
-        await update.message.reply_text(
-            f"{pe('sparkle')} Bold:\n{html.escape(text_font(text, 'bold'))}",
             reply_markup=back_keyboard(), parse_mode="HTML")
         context.user_data["flow"] = None
         return
