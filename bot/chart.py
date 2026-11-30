@@ -21,6 +21,49 @@ RED = (244, 63, 94)
 AMBER = (245, 158, 11)
 WICK = (200, 200, 210)
 
+WATERMARK_TEXT = "LITTLE MATRIX"
+# Very light — just barely visible (alpha ~0.10), so the watermark
+# never distracts from the chart (the owner, 2026-11-30, Fix 49).
+WATERMARK_ALPHA = 26
+
+
+def chart_title(title):
+    """Chart title with the QUOTEX brand suffix (Fix 49): every
+    chart title ends with " QUOTEX" — the signal line
+    "CADCHF-OTC 16:24 M1 PUT" becomes
+    "CADCHF-OTC 16:24 M1 PUT QUOTEX". None/empty titles stay as-is,
+    and a title that already ends with " QUOTEX" is left alone."""
+    if not title:
+        return title
+    if title.endswith(" QUOTEX"):
+        return title
+    return f"{title} QUOTEX"
+
+
+def _draw_watermark(img):
+    """Straight (horizontal), very light "LITTLE MATRIX" watermark,
+    centred on the chart (Fix 49). Drawn on a separate RGBA overlay
+    at ~0.10 alpha and composited, so it stays barely visible and
+    never distracts from the candles. Returns a new RGB image."""
+    from PIL import Image, ImageDraw, ImageFont
+    overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    size = max(28, img.size[0] // 16)
+    try:
+        font = ImageFont.truetype("DejaVuSans-Bold.ttf", size)
+    except Exception:
+        try:
+            font = ImageFont.truetype("DejaVuSans.ttf", size)
+        except Exception:
+            font = ImageFont.load_default()
+    bbox = od.textbbox((0, 0), WATERMARK_TEXT, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    x = (img.size[0] - tw) // 2 - bbox[0]
+    y = (img.size[1] - th) // 2 - bbox[1]
+    od.text((x, y), WATERMARK_TEXT, font=font,
+            fill=(255, 255, 255, WATERMARK_ALPHA))
+    return Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
+
 
 def _fmt_price(v):
     """Same price format as the candle viewer: >=1000 -> 2 decimals,
@@ -62,6 +105,7 @@ def draw_candles_png(candles, highlight_idx=None, mark=None,
     rows = list(candles or [])
     if not rows:
         raise ValueError("no candles to draw")
+    title = chart_title(title)
     img = Image.new("RGB", (width, height), BG)
     draw = ImageDraw.Draw(img)
     top = 34 if title else 10
@@ -131,6 +175,8 @@ def draw_candles_png(candles, highlight_idx=None, mark=None,
     last = rows[-1]
     draw.text((right + 6, bottom - 6), _fmt_price(last["close"]),
               fill=GREEN if last["close"] >= last["open"] else RED)
+    # Fix 49: straight, very light "LITTLE MATRIX" watermark.
+    img = _draw_watermark(img)
     out = io.BytesIO()
     img.save(out, format="PNG")
     return out.getvalue()
@@ -167,6 +213,7 @@ def draw_trend_png(candles, title=None, width=720, height=520):
     rows = list(candles or [])
     if not rows:
         raise ValueError("no candles to draw")
+    title = chart_title(title)
     img = Image.new("RGB", (width, height), BG)
     draw = ImageDraw.Draw(img)
     # Layout: candle area on top, RSI panel at the bottom.
@@ -264,6 +311,8 @@ def draw_trend_png(candles, title=None, width=720, height=520):
     if cur is not None:
         draw.text((right + 6, rsi_bottom - 6), f"{cur:.1f}",
                   fill=RSI_COLOR)
+    # Fix 49: straight, very light "LITTLE MATRIX" watermark.
+    img = _draw_watermark(img)
     out = io.BytesIO()
     img.save(out, format="PNG")
     return out.getvalue()

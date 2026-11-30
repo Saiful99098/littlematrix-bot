@@ -391,13 +391,27 @@ async def _send_photo_or_text(bot, chat_id, png, caption, what):
         return False
 
 
+def format_signal_caption(asset, hhmm, direction, mtg1=False):
+    """Auto Live SIGNAL caption (Fix 50, the owner 2026-11-30):
+    six lines — a bold header with the premium diamond on both
+    sides, then Pair / Direction / Time (Dhaka, UTC+6) /
+    Timeframe / Martingale. `hhmm` is the signal's Dhaka time.
+    The RESULT caption and the 5-signal summary are unchanged."""
+    martingale = "MTG1" if mtg1 else "—"
+    return (
+        f"<b>{pe('diamond')} — AUTO LIVE SIGNAL • QUOTEX — {pe('diamond')}</b>\n"
+        f"Pair: {display_asset(asset)}\n"
+        f"Direction: {direction}\n"
+        f"Time: {hhmm} (UTC+6 Dhaka)\n"
+        f"Timeframe: M1\n"
+        f"Martingale: {martingale}")
+
+
 async def _send_signal(bot, db, uid, asset, minute_key, direction, now,
                        mtg1=False, extra_chats=()):
     candles = _recent_chart_candles(db, asset, now)
     hhmm = minute_key[11:16]
-    mode = " (MTG1)" if mtg1 else ""
-    caption = (f"{pe('bell')} {display_asset(asset)} — {hhmm} M1 {direction}\n"
-               f"{pe('diamond')} Auto Live Signal{mode}")
+    caption = format_signal_caption(asset, hhmm, direction, mtg1=mtg1)
     try:
         png = draw_candles_png(
             candles, title=f"{display_asset(asset)} {hhmm} M1 {direction}")

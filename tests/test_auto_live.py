@@ -301,7 +301,9 @@ def test_auto_live_mtg1_dot_and_timing():
         bot = FakeBot()
         asyncio.run(auto_live._auto_live_tick(bot, db, now_fn=_now_fn(clock)))
         assert len(bot.photos) == 1, bot.photos
-        assert "(MTG1)" in bot.photos[0][2], bot.photos[0][2]
+        # Fix 50 (2026-11-30): the signal caption is the six-line
+        # format — "Martingale: MTG1" instead of "(MTG1)".
+        assert "Martingale: MTG1" in bot.photos[0][2], bot.photos[0][2]
         # Stop new signals WITHOUT turning OFF (Fix 2): turning OFF
         # would cancel the pending result.
         database.set_auto_assets(123, [])
@@ -580,7 +582,8 @@ def test_auto_live_mtg1_m1_win_is_immediate():
         bot = FakeBot()
         asyncio.run(auto_live._auto_live_tick(bot, db, now_fn=_now_fn(clock)))
         assert len(bot.photos) == 1, bot.photos
-        assert "(MTG1)" in bot.photos[0][2], bot.photos[0][2]
+        # Fix 50 (2026-11-30): six-line caption — "Martingale: MTG1".
+        assert "Martingale: MTG1" in bot.photos[0][2], bot.photos[0][2]
         # Stop new signals WITHOUT turning OFF (Fix 2).
         database.set_auto_assets(123, [])
         # 12:01 wins directly (CALL).
