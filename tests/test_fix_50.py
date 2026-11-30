@@ -4,9 +4,10 @@ Timeframe / Martingale (the owner, 2026-11-30).
 
 Run: python tests/test_fix_50.py
 
-a) format_signal_caption() returns exactly six lines in order,
-   with the real values substituted (Pair, Direction, Time,
-   Timeframe, Martingale: MTG1 when mtg1, "—" otherwise).
+a) format_signal_caption() returns the header, ONE blank line
+   (Fix 51), then Pair / Direction / Time / Timeframe /
+   Martingale: MTG1 when mtg1, "—" otherwise — seven lines
+   when split on "\n", in order, real values substituted.
 b) The header line is bold (<b>...</b>) and holds the premium
    diamond emoji tag on both sides — no literal ◆ character.
 c) The Time line ends with "(UTC+6 Dhaka)" and the caption has
@@ -56,22 +57,27 @@ def _strip_premium_tags(text):
 
 
 def test_signal_caption_six_lines():
-    """a) Exactly six lines, in order, real values substituted."""
+    """a) Header, ONE blank line (Fix 51), then the five fields
+    in order, real values substituted, each field line ending
+    with ONE premium emoji (Fix 51 addition)."""
     cap = format_signal_caption("NZDCHF_otc", "16:37", "CALL", mtg1=True)
     lines = cap.split("\n")
-    assert len(lines) == 6, lines
+    assert len(lines) == 7, lines
     assert lines[0].startswith("<b>") and lines[0].endswith("</b>"), lines[0]
     assert "AUTO LIVE SIGNAL" in lines[0] and "QUOTEX" in lines[0], lines[0]
-    assert lines[1] == "Pair: NZDCHF-OTC", lines[1]
-    assert lines[2] == "Direction: CALL", lines[2]
-    assert lines[3] == "Time: 16:37 (UTC+6 Dhaka)", lines[3]
-    assert lines[4] == "Timeframe: M1", lines[4]
-    assert lines[5] == "Martingale: MTG1", lines[5]
-    # Non-MTG1 signal: no invented "MTG1".
+    assert lines[1] == "", lines  # Fix 51: blank line after the header
+    assert lines[2] == f"Pair: NZDCHF-OTC {pe('chart')}", lines[2]
+    assert lines[3] == f"Direction: CALL {pe('up')}", lines[3]
+    assert lines[4] == f"Time: 16:37 (UTC+6 Dhaka) {pe('hourglass')}", lines[4]
+    assert lines[5] == f"Timeframe: M1 {pe('lightning')}", lines[5]
+    assert lines[6] == f"Martingale: MTG1 {pe('refresh')}", lines[6]
+    # Non-MTG1 signal: no invented "MTG1"; PUT gets the down arrow.
     cap2 = format_signal_caption("BTCUSD_otc", "09:02", "PUT", mtg1=False)
-    assert cap2.split("\n")[5] == "Martingale: —", cap2
-    assert cap2.split("\n")[1] == "Pair: BTCUSD-OTC", cap2
-    print("PASS a) signal caption is six lines in order, real values")
+    assert cap2.split("\n")[6] == f"Martingale: — {pe('refresh')}", cap2
+    assert cap2.split("\n")[3] == f"Direction: PUT {pe('down')}", cap2
+    assert cap2.split("\n")[2] == f"Pair: BTCUSD-OTC {pe('chart')}", cap2
+    assert cap2.split("\n")[1] == "", cap2
+    print("PASS a) signal caption is header + blank line + 5 fields, in order")
 
 
 def test_header_bold_premium_diamond():
@@ -86,10 +92,12 @@ def test_header_bold_premium_diamond():
 
 
 def test_time_utc6_no_gmt():
-    """c) Time line ends with "(UTC+6 Dhaka)"; no "GMT" anywhere."""
+    """c) Time line holds "(UTC+6 Dhaka)" before its premium
+    emoji; no "GMT" anywhere."""
     cap = format_signal_caption("NZDCHF_otc", "16:37", "CALL", mtg1=True)
     time_line = [ln for ln in cap.split("\n") if ln.startswith("Time:")][0]
-    assert time_line.endswith("(UTC+6 Dhaka)"), time_line
+    assert "(UTC+6 Dhaka)" in time_line, time_line
+    assert time_line.endswith(pe("hourglass")), time_line
     assert "GMT" not in cap, cap
     print("PASS c) Time line is '(UTC+6 Dhaka)', no GMT")
 
