@@ -428,7 +428,9 @@ def test_backfill_reruns_after_window_change():
             pass
     finally:
         collector.dhaka_now = _real_now
-    assert db.count_total() == 2 * 7921, db.count_total()
+    # The loop uses the BACKFILL_DAYS default (30 since Fix 52):
+    # 30 completed days x 1440 + today 00:00-12:00 (721) = 43921/asset.
+    assert db.count_total() == 2 * 43921, db.count_total()
     assert db.get_state("backfill_window") == "full-day"
     print("PASS f4) backfill re-runs after window change — old half-day "
           "state is topped up to full days")

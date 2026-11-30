@@ -145,7 +145,12 @@ PORT = int(os.getenv("PORT", "10000"))
 # Collector: on in db mode. Also needs COLLECTOR_ENABLED=true.
 COLLECTOR_ENABLED = os.getenv("COLLECTOR_ENABLED", "False").lower() == "true"
 # Backfill: how many completed days to collect on startup (Render test).
-BACKFILL_DAYS = int(os.getenv("BACKFILL_DAYS", "5"))
+# Fix 52 (2026-11-30): 30 days — more history makes the FS win%
+# far more reliable (27/30 = 90% pins the true rate to ~74-97%,
+# vs 9/10 = 90% at ~60-98%). The collector only fetches MISSING
+# dates (collector._backfill_seconds_back), so a re-run does not
+# re-fetch the 30 days; env BACKFILL_DAYS still overrides.
+BACKFILL_DAYS = int(os.getenv("BACKFILL_DAYS", "30"))
 # Collection window each day, Asia/Dhaka (UTC+6): 00:00-11:59.
 # Only candles inside this window are stored (720 per asset per day).
 COLLECTION_START = os.getenv("COLLECTION_START", "00:00")

@@ -1526,10 +1526,14 @@ async def _show_futures_days_question(query, context):
                _btn("8 Days", "fs_days_8", icon="days"),
                _btn("9 Days", "fs_days_9", icon="days"),
                _btn("10 Days", "fs_days_10", icon="days")],
+              [_btn("15 Days", "fs_days_15", icon="days"),
+               _btn("20 Days", "fs_days_20", icon="days"),
+               _btn("25 Days", "fs_days_25", icon="days"),
+               _btn("30 Days", "fs_days_30", icon="days")],
               [_btn("Back", "menu_main", icon="back")]]
         await query.edit_message_text(
             f"{pe('diamond')} How many days of history should shape the signals? {pe('chart')}\n"
-            "The database holds the last 10 full days (00:00-23:59 each day). "
+            "The database holds up to the last 30 full days (00:00-23:59 each day). "
             "Signals are built from those days at the same HH:MM.",
             reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
         return

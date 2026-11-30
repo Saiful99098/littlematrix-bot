@@ -359,10 +359,12 @@ def test_fix24_tiered_ranking():
 
 
 def test_fix24_days_picker_1_to_10():
-    """The FS days question offers ALL 10 days (db mode, 'last 10
-    full days'): 1-5 on row 1, 6-10 on row 2. Tapping 6 Days / 8 Days
-    stores 6 / 8 (Fix 25 — 4, 6, 8, 9 were missing); tapping 10 Days
-    stores 10 and moves on to the win-% prompt."""
+    """The FS days question offers ALL 10 days (db mode, 'last 30
+    full days' — Fix 52 raised the picker from 10 to 30 days):
+    1-5 on row 1, 6-10 on row 2, 15/20/25/30 on row 3. Tapping
+    6 Days / 8 Days stores 6 / 8 (Fix 25 — 4, 6, 8, 9 were
+    missing); tapping 10 Days stores 10 and moves on to the
+    win-% prompt."""
     db, tmp = _tmp_db()
     restore = _setup(db)
     restore_users = _setup_users()
@@ -377,8 +379,8 @@ def test_fix24_days_picker_1_to_10():
                 for row in q.markups[-1].inline_keyboard]
         assert rows[0] == [f"fs_days_{n}" for n in (1, 2, 3, 4, 5)], rows
         assert rows[1] == [f"fs_days_{n}" for n in (6, 7, 8, 9, 10)], rows
-        assert "last 10 full days" in q.texts[-1], q.texts[-1]
-        assert "last 5 full days" not in q.texts[-1], q.texts[-1]
+        assert "last 30 full days" in q.texts[-1], q.texts[-1]
+        assert "last 10 full days" not in q.texts[-1], q.texts[-1]
         # Fix 25: the previously missing buttons store their day count.
         _drive(ctx, q, "fs_days_6")
         assert ctx.user_data["fs_days"] == 6, ctx.user_data

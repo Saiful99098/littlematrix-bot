@@ -476,6 +476,27 @@ def _tail_seconds_back(db, asset, oldest_start, now):
     return max(600, int((now.astimezone(timezone.utc) - tail_start).total_seconds()))
 
 
+def _backfill_seconds_back(db, asset, dates, oldest_start, now):
+    """Seconds to fetch for one asset in the backfill (Fix 52).
+
+    The plain tail (_tail_seconds_back) only reaches back to the
+    asset's LAST stored candle — so an asset with recent data but
+    missing OLD days inside the window would fetch a few minutes
+    and never fill its old gap, however many times the backfill
+    ran. When ANY completed day in `dates` is incomplete for this
+    asset, fetch the FULL span (oldest_start -> now) so the old
+    gap is filled; otherwise only the recent tail is needed.
+    get_historical_candles() fetches back from NOW, so the full
+    span re-fetches recent minutes too — harmless, the insert
+    upserts them. A fetch that returns nothing for very old dates
+    is skipped gracefully by the caller (raw is None/empty).
+    """
+    for d in dates:
+        if db.count_candles(asset, d) < CANDLES_PER_DAY:
+            return fetch_seconds_back(oldest_start, now)
+    return _tail_seconds_back(db, asset, oldest_start, now)
+
+
 def _asset_backfill_complete(db, asset, dates, now):
     """True when an asset already has its full backfill span in the DB:
     every completed day in `dates` at all 1440 candles, and today from
@@ -673,9 +694,13 @@ async def run_backfill(db, session, days=None, now=None):
                         ", ".join(batch))
             done += len(batch)
             continue
-        # Tail fetch: each asset fetches only its missing part
-        # (last stored candle -> now), not the whole 5-day span.
-        spans = {a: _tail_seconds_back(db, a, oldest_start, now) for a in todo}
+        # Each asset fetches only its missing part: assets missing
+        # OLD days get the full span (the tail alone would never
+        # reach them), assets complete for old days get just the
+        # recent tail (last stored candle -> now), not the whole
+        # 30-day span.
+        spans = {a: _backfill_seconds_back(db, a, dates, oldest_start, now)
+                 for a in todo}
         raw_by_asset = await _fetch_assets_3_at_a_time(session, todo, spans)
         for asset, raw in raw_by_asset.items():
             if not raw:
