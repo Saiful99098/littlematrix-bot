@@ -10,10 +10,12 @@ a) Removed buttons/callbacks are gone: MAIN_MENU has no Swap C/P,
    callbacks are gone too (handlers.py source has none of them).
    Driving any removed callback opens no tool.
 b) Exactly ONE Backtest Lab in the menu and it IS the filter:
-   tapping menu_backtest shows the filter intro ("Send the signal
-   list to filter..."); pasting a list offers backtest_days_1..10;
-   tapping one asks for the win-% threshold and stores it under
-   the backtest keys (flow backtest_pct, user_data backtest_days).
+   tapping menu_backtest shows the mode picker (Fix 34: OTC,
+   Blackout, Whiteout, Real Market); tapping OTC shows the filter
+   intro ("Send the signal list to filter..."); pasting a list
+   offers backtest_days_1..10; tapping one asks for the win-%
+   threshold and stores it under the backtest keys (flow
+   backtest_pct, user_data backtest_days).
 c) Limits consolidated: _LIMITED_FEATURES / _LIMIT_LABELS contain
    exactly one "backtest" entry and no "news" / "swap" / "filter"
    entries; running the renamed lab counts one use under the
@@ -115,15 +117,27 @@ def test_removed_callbacks_do_nothing():
 
 
 def test_menu_backtest_is_the_filter():
-    """b) menu_backtest shows the filter intro; pasting a list
-    offers backtest_days_1..10; tapping one asks for the win-%
-    threshold under the backtest keys."""
+    """b) menu_backtest shows the mode picker (Fix 34: OTC /
+    Blackout / Whiteout / Real Market first); tapping OTC shows
+    the filter intro; pasting a list offers backtest_days_1..10;
+    tapping one asks for the win-% threshold under the backtest
+    keys."""
     db, tmp = _tmp_db()
     restore = _setup(db)
     try:
         ctx = FakeContext()
         q = FakeQuery("menu_backtest")
         _drive(ctx, q, "menu_backtest")
+        picker = q.texts[-1]
+        assert "Backtest Lab" in picker, picker
+        assert "Which signal type" in picker, picker
+        rows = [[b.callback_data for b in row]
+                for row in q.markups[-1].inline_keyboard]
+        assert rows == [["backtest_mode_OTC", "backtest_mode_BLACKOUT"],
+                        ["backtest_mode_WHITEOUT", "backtest_mode_REAL"],
+                        ["menu_main"]], rows
+        # Tapping OTC shows the filter intro (Fix 29 wording).
+        _drive(ctx, q, "backtest_mode_OTC")
         intro = q.texts[-1]
         assert "Backtest Lab" in intro, intro
         assert "Send the signal list to filter" in intro, intro
@@ -149,8 +163,8 @@ def test_menu_backtest_is_the_filter():
         assert "3 day(s)" in q.texts[-1], q.texts[-1]
     finally:
         restore()
-    print("PASS b) menu_backtest is the filter: intro + 1-10 day "
-          "picker + backtest_days/backtest_pct keys")
+    print("PASS b) menu_backtest is the filter: mode picker (Fix 34) "
+          "+ intro + 1-10 day picker + backtest_days/backtest_pct keys")
 
 
 def test_limits_consolidated():
@@ -181,6 +195,8 @@ def test_limits_consolidated():
         ctx = FakeContext()
         q = FakeQuery("menu_backtest")
         _drive(ctx, q, "menu_backtest")
+        # Fix 34: pick the mode first, then paste the list.
+        _drive(ctx, q, "backtest_mode_OTC")
         _send_text(ctx, "BTCUSD-OTC,09:00 M1 CALL")
         _drive(ctx, q, "backtest_days_2")
         upd = _send_text(ctx, "70")

@@ -106,7 +106,10 @@ def test_fix22_split_chunks():
 def test_fix22_run_futures_sends_all_chunks():
     """_run_futures sends the whole list: the first chunk edits the
     tapped message, the rest go out as their own messages — no line
-    is lost and no '+N more' appears anywhere."""
+    is lost and no '+N more' appears anywhere. Fix 36: the first
+    chunk carries the header but NO keyboard — Refresh + Back sit
+    on the LAST chunk, and the refresh spec is keyed by that last
+    message's id."""
     long_text = handlers._join_futures_text(
         handlers._futures_template_head("OTC FS", "29.11.2026", 80),
         [f"<code>USDARS-OTC,09:{i:02d} M1 PUT</code>" for i in range(200)],
@@ -130,13 +133,23 @@ def test_fix22_run_futures_sends_all_chunks():
         assert "narrow the window" not in all_text, all_text[-300:]
         assert "more (" not in all_text, all_text[-300:]
         assert len(ctx.bot.messages) >= 1, ctx.bot.messages
-        # The first chunk carries the header + Refresh button.
+        # The first chunk carries the header, but NO keyboard.
         assert "FUTURE SIGNALS" in q.texts[-1], q.texts[-1]
-        assert _button(q, "refresh") is not None, q.texts[-1]
+        assert q.markups[-1] is None, \
+            "Fix 36: keyboard must NOT be on the first chunk"
+        # The LAST sent message carries the Refresh button.
+        last_kb = ctx.bot.sent_markups[-1]
+        assert last_kb is not None, "Fix 36: keyboard missing on last chunk"
+        assert any(b.callback_data == "refresh"
+                   for row in last_kb.inline_keyboard for b in row), last_kb
+        # The refresh spec is keyed by that last message's id.
+        assert ctx.bot.sent_mids[-1] in ctx.user_data.get("result_specs", {}), \
+            ctx.user_data.get("result_specs")
     finally:
         handlers._compute_futures_text = real
     print("PASS Fix 22) _run_futures: first chunk edits the message, "
-          "the rest are sent as own messages, all 200 lines arrive")
+          "the rest are sent as own messages, all 200 lines arrive; "
+          "Fix 36: keyboard on the LAST chunk, spec keyed by its id")
 
 
 # ---- Fix 23: OTC Board buttons ----

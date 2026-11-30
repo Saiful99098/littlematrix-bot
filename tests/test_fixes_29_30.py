@@ -137,16 +137,22 @@ def _filter_win_pct(db, line, days=4):
 def test_fix29_intro_and_days_picker():
     """menu_backtest intro (Fix 32: renamed from menu_filter):
     the 'I will check every line...' text is gone, the 'Send the
-    signal list...' line + example remain. The days picker after
-    pasting a list offers all 10 days in the FS layout (row 1:
-    1-5, row 2: 6-10, row 3: Back), and tapping 4/6/7/8/9/10
-    asks for the win-% threshold."""
+    signal list...' line + example remain. Fix 34 (2026-11-30)
+    added a mode picker FIRST — menu_backtest shows OTC /
+    Blackout / Whiteout / Real Market, and the intro appears
+    after tapping a mode. The days picker after pasting a list
+    offers all 10 days in the FS layout (row 1: 1-5, row 2:
+    6-10, row 3: Back), and tapping 4/6/7/8/9/10 asks for the
+    win-% threshold."""
     db, tmp = _tmp_db()
     restore = _setup(db)
     try:
         ctx = FakeContext()
         q = FakeQuery("menu_backtest")
         _drive(ctx, q, "menu_backtest")
+        picker = q.texts[-1]
+        assert "Which signal type" in picker, picker
+        _drive(ctx, q, "backtest_mode_OTC")
         intro = q.texts[-1]
         assert "Send the signal list to filter" in intro, intro
         assert "BTCUSD-OTC,09:02 M1 CALL" in intro, intro
@@ -186,9 +192,9 @@ def test_fix29_intro_and_days_picker():
             assert f"{n} day(s)" in q2.texts[-1], q2.texts[-1]
     finally:
         restore()
-    print("PASS Fix 29) intro text removed (example line kept); "
-          "days picker offers 1-10 in FS layout; backtest_days_ "
-          "accepts every day 1-10")
+    print("PASS Fix 29) intro text removed (example line kept, after "
+          "the Fix 34 mode picker); days picker offers 1-10 in FS "
+          "layout; backtest_days_ accepts every day 1-10")
 
 
 # ---- Fix 30: the helper, unit level ----

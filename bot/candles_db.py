@@ -390,6 +390,98 @@ class CandleDB:
                 out[asset][d].append(candle)
         return out
 
+    def get_minute_stats(self, assets, dates, start="00:00", end="23:59"):
+        """Per-(asset, HH:MM) vote counts + representative candles,
+        aggregated IN SQL (Fix 33, the owner, 2026-11-30).
+
+        The old db-mode FS path loaded EVERY raw candle (~1.19M rows
+        for ALL assets x 9 days) into Python and majority-voted /
+        strength-checked them in pure-Python loops — CPU-bound work
+        that starved the event loop (and, on Render/Postgres, moved
+        ~1M rows over the network first). This returns only one row
+        per (asset, minute) that has candles in the window.
+
+        Returns {asset: {hhmm: {"calls": int, "puts": int,
+        "rep": {"open","high","low","close"} | None,
+        "rep_voting": {...} | None}}} where:
+        - calls/puts count the days whose candle at that HH:MM
+          closed up / down (DOJI days count for neither — exactly
+          the old majority_vote inputs).
+        - "rep" is the NEWEST selected day's candle at that HH:MM
+          (the old engine's `slot["candle"] = c` overwrite order).
+        - "rep_voting" is the newest day's NON-DOJI candle at that
+          HH:MM (the old BLACKOUT/WHITEOUT engine's representative
+          candle — it only ever kept a non-DOJI T-1 candle). None
+          when every day at that minute is DOJI / missing.
+        Assets with no candles get an empty dict. The SQL is
+        backend-conditional (same pattern as get_dates): Postgres
+        DATE(ts + INTERVAL '6 hours') / to_char(..., 'HH24:MI'),
+        SQLite date(ts, '+6 hours') / strftime('%H:%M', ...).
+        Formulation: one GROUP BY for the counts plus the newest
+        timestamp per (asset, minute) — the newest day's row at
+        that minute IS the max ts in the group — then two indexed
+        joins back to the candles table for the representative
+        rows (newest day, and newest non-DOJI day). The ts range
+        probe uses the (asset, ts) index, like
+        get_candles_multi_assets; the Dhaka-date IN list drops
+        gap days inside the range. (An earlier window-function
+        formulation — ROW_NUMBER + SUM OVER — was correct but
+        slower than the old path on SQLite: 13.6 s vs 9.3 s, so
+        it was replaced by this GROUP BY + join form.)"""
+        assets = [normalize_asset_name(a) for a in assets]
+        dates = sorted(set(dates))
+        out = {a: {} for a in assets}
+        if not assets or not dates:
+            return out
+        if self.backend == "postgres":
+            ddate = "DATE(ts + INTERVAL '6 hours')"
+            hhmm = "to_char(ts + INTERVAL '6 hours', 'HH24:MI')"
+        else:
+            ddate = "date(ts, '+6 hours')"
+            hhmm = "strftime('%H:%M', ts, '+6 hours')"
+        placeholders_a = ",".join("?" * len(assets))
+        placeholders_d = ",".join("?" * len(dates))
+        start_utc, _ = dhaka_date_range_utc(dates[0])
+        _, end_utc = dhaka_date_range_utc(dates[-1])
+        grouped = (
+            "SELECT asset, "
+            f"{hhmm} AS hhmm, "
+            "SUM(CASE WHEN close > open THEN 1 ELSE 0 END) AS calls, "
+            "SUM(CASE WHEN close < open THEN 1 ELSE 0 END) AS puts, "
+            "MAX(ts) AS max_ts, "
+            "MAX(CASE WHEN close <> open THEN ts END) AS max_ts_voting "
+            "FROM candles "
+            f"WHERE asset IN ({placeholders_a}) "
+            "AND ts >= ? AND ts < ? "
+            f"AND {ddate} IN ({placeholders_d}) "
+            f"AND {hhmm} BETWEEN ? AND ? "
+            f"GROUP BY asset, {hhmm}"
+        )
+        sql = (
+            "SELECT g.asset, g.hhmm, g.calls, g.puts, "
+            "r.open, r.high, r.low, r.close, "
+            "rv.open, rv.high, rv.low, rv.close "
+            "FROM (" + grouped + ") g "
+            "JOIN candles r ON r.asset = g.asset AND r.ts = g.max_ts "
+            "LEFT JOIN candles rv ON rv.asset = g.asset "
+            "AND rv.ts = g.max_ts_voting "
+            "ORDER BY g.asset, g.hhmm"
+        )
+        cur = self._execute(
+            sql, (*assets, utc_iso(start_utc), utc_iso(end_utc),
+                  *dates, start, end))
+        for (asset, hh, calls, puts, ro, rh, rl, rc,
+             vo, vh, vl, vc) in cur.fetchall():
+            rep = ({"open": float(ro), "high": float(rh),
+                    "low": float(rl), "close": float(rc)}
+                   if ro is not None else None)
+            rep_voting = ({"open": float(vo), "high": float(vh),
+                           "low": float(vl), "close": float(vc)}
+                          if vo is not None else None)
+            out[asset][hh] = {"calls": int(calls), "puts": int(puts),
+                              "rep": rep, "rep_voting": rep_voting}
+        return out
+
     def get_candle(self, asset, date_str, hhmm):
         """One candle for asset + Dhaka date + HH:MM, or None."""
         for c in self.get_candles(asset, date_str):

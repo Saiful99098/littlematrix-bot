@@ -853,3 +853,156 @@ def generate_prev_minute_signals_from_db(db, asset, dates, start="00:00",
     return generate_prev_minute_signals(days_data, asset, start, end,
                                         mode=mode,
                                         min_win_rate=min_win_rate)
+
+
+# ---- Fix 33: the same generators, fed by SQL aggregation ---------
+# CandleDB.get_minute_stats() computes the per-(asset, HH:MM)
+# calls/puts + representative candle in SQL and returns only one
+# small row per minute. These functions mirror
+# generate_futures_signals() / generate_prev_minute_signals()
+# exactly on that aggregated input: same majority vote, same
+# win-rate filter (n_days = len(dates)), same strength cascade,
+# same gap filter, same signal dicts (asset/hhmm/direction/
+# win_rate/calls/puts/days/strength). The only thing that cannot
+# be mirrored is the optional strict EMA trend check
+# (apply_trend=True needs the full per-day close series, which
+# the aggregation deliberately drops) — no db-mode caller uses
+# it, so passing True raises instead of silently changing the
+# result. stats: {hhmm: {"calls", "puts", "rep", "rep_voting"}}
+# as returned by CandleDB.get_minute_stats() for one asset.
+
+
+def generate_futures_signals_from_stats(stats, asset, start="00:00",
+                                        end="23:59",
+                                        min_win_rate=MIN_WIN_RATE,
+                                        apply_trend=False, apply_gap=True,
+                                        n_days=1):
+    """FUTURES signals from SQL-aggregated minute stats (Fix 33).
+
+    stats maps HH:MM -> {"calls", "puts", "rep"} (see
+    CandleDB.get_minute_stats). "rep" is the newest day's candle
+    at that minute — the strength cascade runs on it, exactly as
+    the raw-candle engine runs on its representative candle."""
+    if apply_trend:
+        raise ValueError("apply_trend is not supported from aggregated "
+                         "stats (the per-day close series is not kept)")
+    signals = []
+    for hhmm in sorted(stats):
+        if not (start <= hhmm <= end):
+            continue
+        st = stats[hhmm]
+        calls, puts = st["calls"], st["puts"]
+        total = calls + puts
+        if total == 0:
+            continue  # only DOJI days (or no days) at this minute
+        if calls > puts:
+            direction, win_rate = "CALL", calls / total
+        elif puts > calls:
+            direction, win_rate = "PUT", puts / total
+        else:
+            continue  # tie (e.g. 1-1 on 2 days)
+        if n_days >= 2 and win_rate < min_win_rate:
+            continue
+        rep = st.get("rep")
+        if rep is None:
+            continue
+        signals.append({
+            "asset": asset,
+            "hhmm": hhmm,
+            "direction": direction,
+            "win_rate": win_rate,
+            "calls": calls,
+            "puts": puts,
+            "days": n_days,
+            "_candle": rep,
+        })
+
+    signals = _apply_strength_cascade(signals)
+    if apply_gap:
+        signals = apply_gap_filter(signals, MIN_GAP_MINUTES)
+    return _annotate_strength(signals)
+
+
+def generate_prev_minute_signals_from_stats(stats, asset, start="00:00",
+                                            end="23:59", mode="BLACKOUT",
+                                            min_win_rate=MIN_WIN_RATE,
+                                            n_days=1):
+    """BLACKOUT / WHITEOUT signals from SQL-aggregated stats (Fix 33).
+
+    A signal at T uses the (T-1) minute's aggregated votes:
+    BLACKOUT flips them, WHITEOUT keeps them. T=00:00 never
+    produces a signal. The strength cascade runs on the T-1
+    minute's "rep_voting" candle (the newest non-DOJI day's T-1
+    candle) — the same candle the raw engine uses as its
+    representative. calls/puts in the returned dicts are the
+    FLIPPED vote counts, exactly as the raw engine reports them."""
+    mode = (mode or "BLACKOUT").upper()
+    if mode not in ("BLACKOUT", "WHITEOUT"):
+        raise ValueError(f"unknown prev-minute mode: {mode!r}")
+    signals = []
+    start_m = hhmm_to_minutes(start)
+    end_m = hhmm_to_minutes(end)
+    for mins in range(start_m, end_m + 1):
+        hhmm = f"{mins // 60:02d}:{mins % 60:02d}"
+        prev = _prev_hhmm(hhmm)
+        if prev is None:
+            continue
+        st = stats.get(prev)
+        if not st:
+            continue
+        calls, puts = st["calls"], st["puts"]
+        if mode == "BLACKOUT":
+            calls, puts = puts, calls  # flipped votes
+        total = calls + puts
+        if total == 0:
+            continue  # only DOJI/missing T-1 candles
+        if calls > puts:
+            direction, win_rate = "CALL", calls / total
+        elif puts > calls:
+            direction, win_rate = "PUT", puts / total
+        else:
+            continue  # tie
+        if n_days >= 2 and win_rate < min_win_rate:
+            continue
+        rep = st.get("rep_voting")
+        if rep is None:
+            continue
+        signals.append({
+            "asset": asset,
+            "hhmm": hhmm,
+            "direction": direction,
+            "win_rate": win_rate,
+            "calls": calls,
+            "puts": puts,
+            "days": n_days,
+            "_candle": rep,
+        })
+
+    signals = _apply_strength_cascade(signals)
+    return _annotate_strength(signals)
+
+
+def generate_futures_signals_from_db_stats(db, asset, dates, start="00:00",
+                                           end="23:59",
+                                           min_win_rate=MIN_WIN_RATE,
+                                           apply_gap=True):
+    """FUTURES signals from DB candles via SQL aggregation (Fix 33):
+    one get_minute_stats() query, then the stats engine. Same
+    output as generate_futures_signals_from_db()."""
+    stats = db.get_minute_stats([asset], dates, start, end).get(asset, {})
+    return generate_futures_signals_from_stats(
+        stats, asset, start, end, min_win_rate=min_win_rate,
+        apply_gap=apply_gap, n_days=len(dates))
+
+
+def generate_prev_minute_signals_from_db_stats(db, asset, dates,
+                                               start="00:00", end="23:59",
+                                               mode="BLACKOUT",
+                                               min_win_rate=MIN_WIN_RATE):
+    """BLACKOUT / WHITEOUT signals from DB candles via SQL
+    aggregation (Fix 33). Same output as
+    generate_prev_minute_signals_from_db()."""
+    stats = db.get_minute_stats([asset], dates, start, end).get(asset, {})
+    return generate_prev_minute_signals_from_stats(
+        stats, asset, start, end, mode=mode, min_win_rate=min_win_rate,
+        n_days=len(dates))

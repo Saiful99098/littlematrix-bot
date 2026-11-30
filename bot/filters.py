@@ -20,6 +20,15 @@ all three agree:
 
 The output keeps the input's lines exactly as pasted (same format),
 only the kept ones, with a summary of how many were kept.
+
+Fix 34 (the owner, 2026-11-30) — the lab asks WHICH signal type
+first: OTC, Blackout, Whiteout or Real Market. OTC / Real Market
+lines carry a CALL/PUT direction (unchanged logic). Blackout /
+Whiteout lines carry NO direction — the direction is derived from
+the T-1 candle (Blackout = opposite T-1, Whiteout = same as T-1)
+and the win% is how often T went that way over the selected days.
+A Blackout/Whiteout line WITH a direction is still accepted and
+checked with the fixed-direction logic (be lenient).
 """
 from __future__ import annotations
 
@@ -32,19 +41,26 @@ from .signal_engine import (
 )
 
 LINE_RE = re.compile(
-    r"^\s*([A-Za-z0-9]+(?:[-_][A-Za-z]+)?)\s*,\s*(\d{1,2}:\d{2})\s+M1\s+(CALL|PUT)\s*$",
+    r"^\s*([A-Za-z0-9]+(?:[-_][A-Za-z]+)?)\s*,\s*(\d{1,2}:\d{2})\s+M1(?:\s+(CALL|PUT))?\s*$",
     re.IGNORECASE,
 )
 
 
 def parse_line(line):
+    """Parse one pasted signal line. The trailing CALL/PUT is
+    optional (Fix 34): Blackout/Whiteout lines carry no direction
+    ("BTCUSD-OTC,09:02 M1") and parse with direction None — the
+    caller derives the direction from T-1. OTC / Real Market
+    lines still need a direction; the caller rejects a None
+    direction in those modes."""
     m = LINE_RE.match(line.strip())
     if not m:
         return None
     asset = m.group(1).upper()
     h, mi = m.group(2).split(":")
     hhmm = f"{int(h):02d}:{int(mi):02d}"
-    return {"asset": asset, "hhmm": hhmm, "direction": m.group(3).upper()}
+    direction = m.group(3).upper() if m.group(3) else None
+    return {"asset": asset, "hhmm": hhmm, "direction": direction}
 
 
 def _prev_hhmm(hhmm):
@@ -68,8 +84,12 @@ def _win_rate_and_pattern(db, asset, hhmm, direction, days, today):
 
     win_rate is the fraction of days (with a non-DOJI T candle)
     whose T candle matched `direction`. votes is how many days
-    voted. pattern_info is (pattern, t1_calls, t1_puts) where
-    pattern is "BLACKOUT" / "WHITEOUT" / None.
+    voted. pattern_info is (pattern, t1_calls, t1_puts, blackout,
+    whiteout) where pattern is "BLACKOUT" / "WHITEOUT" / None and
+    blackout / whiteout are the raw day counts (days where T went
+    opposite / same as that day's T-1). Fix 34 added the two raw
+    counts so the Blackout/Whiteout filter can compute its win%
+    from them without re-running the DB loop.
     """
     from .candles_db import normalize_asset_name
 
@@ -77,7 +97,7 @@ def _win_rate_and_pattern(db, asset, hhmm, direction, days, today):
     dates = db.get_dates(asset) if hasattr(db, "get_dates") else []
     dates = [d for d in dates if d < today][-days:]
     if not dates:
-        return None, 0, (None, 0, 0)
+        return None, 0, (None, 0, 0, 0, 0)
     t1 = _prev_hhmm(hhmm)
     wins = 0
     votes = 0
@@ -90,7 +110,11 @@ def _win_rate_and_pattern(db, asset, hhmm, direction, days, today):
         if not c:
             continue
         t_dir = candle_direction(normalize_candle(c))
-        if t_dir is None:
+        # candle_direction returns "DOJI" (never None) for a DOJI
+        # candle — a DOJI T day casts no vote (Fix 34: the old
+        # `is None` guard never fired, so DOJI T days diluted the
+        # win% and DOJI T-1 days were all counted as Blackout).
+        if t_dir not in ("CALL", "PUT"):
             continue
         votes += 1
         if t_dir == direction:
@@ -103,19 +127,22 @@ def _win_rate_and_pattern(db, asset, hhmm, direction, days, today):
                     t1_calls += 1
                 elif t1_dir == "PUT":
                     t1_puts += 1
-                if t1_dir is not None:
+                # A DOJI T-1 has no direction to be opposite/same
+                # to — it votes neither way.
+                if t1_dir in ("CALL", "PUT"):
                     if t_dir != t1_dir:
                         blackout += 1
                     else:
                         whiteout += 1
     if votes == 0:
-        return None, 0, (None, 0, 0)
+        return None, 0, (None, 0, 0, 0, 0)
     pattern = None
     if blackout > whiteout:
         pattern = "BLACKOUT"
     elif whiteout > blackout:
         pattern = "WHITEOUT"
-    return wins / votes, votes, (pattern, t1_calls, t1_puts)
+    return wins / votes, votes, (pattern, t1_calls, t1_puts,
+                                 blackout, whiteout)
 
 
 def _trend_agrees(db, asset, direction, today):
@@ -134,15 +161,122 @@ def _trend_agrees(db, asset, direction, today):
     return trend == "DOWN"
 
 
-def filter_one_line(db, line, days, pct, today):
+def _today_t1_direction(db, asset, hhmm, today):
+    """Direction ("CALL" / "PUT") of TODAY's T-1 candle at `hhmm`,
+    or None when today's T-1 candle is missing or DOJI (Fix 34).
+    Used to derive a Blackout/Whiteout signal's direction for
+    today and to check the trend against it."""
+    from .candles_db import normalize_asset_name
+
+    t1 = _prev_hhmm(hhmm)
+    if not t1:
+        return None
+    try:
+        c = db.get_candle(normalize_asset_name(asset), today, t1)
+    except Exception:
+        return None
+    if not c:
+        return None
+    direction = candle_direction(normalize_candle(c))
+    # A DOJI T-1 has no direction — report it as missing.
+    return direction if direction in ("CALL", "PUT") else None
+
+
+def filter_one_line_bw(db, line, days, pct, today, mode):
+    """Check ONE Blackout/Whiteout signal line — a line with NO
+    direction on it (Fix 34). Returns (kept, detail) with the
+    same 5-tuple detail shape as filter_one_line.
+
+    The win% is the share of usable days where T went the way
+    the mode predicts: opposite to that day's T-1 (Blackout) or
+    the same as that day's T-1 (Whiteout). Usable days are the
+    ones where BOTH T and T-1 are non-DOJI (their count is
+    blackout + whiteout) — a day with a DOJI T-1 has no T-1
+    direction to be opposite/same to, so it votes neither way,
+    just like a DOJI T day is excluded from the OTC win%.
+
+    The line is kept only when (a) that win% >= the typed %,
+    (b) the mode's pattern is strictly dominant (blackout >
+    whiteout for Blackout, whiteout > blackout for Whiteout — a
+    tie has no dominant pattern and drops the line), and (c) the
+    EMA trend agrees with the derived direction for TODAY
+    (opposite / same as today's T-1 at that HH:MM). When today's
+    T-1 is missing or DOJI the trend check is skipped, not
+    failed. A line with no usable days is dropped as "no data".
+
+    On a keep, the derived direction is written back into
+    line["direction"] (today's T-1 when available, else the T-1
+    majority across the selected days), so the result shows it.
+    """
+    mode = (mode or "BLACKOUT").upper()
+    if mode not in ("BLACKOUT", "WHITEOUT"):
+        mode = "BLACKOUT"
+    _win_rate, _votes, pat = _win_rate_and_pattern(
+        db, line["asset"], line["hhmm"], "CALL", days, today)
+    if _win_rate is None:
+        return False, (line, None, None, False, "no data")
+    pattern, t1_calls, t1_puts, blackout, whiteout = pat
+    bw_votes = blackout + whiteout
+    if bw_votes == 0:
+        return False, (line, None, None, False, "no data")
+    if mode == "BLACKOUT":
+        win_rate = blackout / bw_votes
+        dominant = blackout > whiteout
+    else:  # WHITEOUT
+        win_rate = whiteout / bw_votes
+        dominant = whiteout > blackout
+    if win_rate * 100 < pct:
+        return False, (line, win_rate, mode, False,
+                       f"win {win_rate * 100:.0f}% < {pct}%")
+    if not dominant:
+        if blackout == whiteout:
+            reason = "no dominant pattern (tie)"
+        else:
+            other = "WHITEOUT" if mode == "BLACKOUT" else "BLACKOUT"
+            reason = f"{other} dominates, not {mode}"
+        return False, (line, win_rate, pattern, False, reason)
+    # Derived direction for today: today's T-1 when it exists
+    # (that is the direction the user would trade today), else
+    # the T-1 majority across the selected days — the same
+    # derivation the FS engine uses for Blackout/Whiteout.
+    t1_today = _today_t1_direction(db, line["asset"], line["hhmm"], today)
+    if t1_today is not None:
+        if mode == "BLACKOUT":
+            derived = "PUT" if t1_today == "CALL" else "CALL"
+        else:
+            derived = t1_today
+        trend = _trend_agrees(db, line["asset"], derived, today)
+        if trend is False:
+            return False, (line, win_rate, mode, False, "trend disagrees")
+    else:
+        t1_majority = "CALL" if t1_calls >= t1_puts else "PUT"
+        if mode == "BLACKOUT":
+            derived = "PUT" if t1_majority == "CALL" else "CALL"
+        else:
+            derived = t1_majority
+    line["direction"] = derived
+    return True, (line, win_rate, mode, True, "")
+
+
+def filter_one_line(db, line, days, pct, today, mode="OTC"):
     """Check ONE parsed signal line against the DB. Returns
     (kept, detail) where detail is (line, win_rate, pattern, kept,
-    reason)."""
+    reason).
+
+    mode (Fix 34): "OTC" / "REAL" use the fixed-direction logic
+    below. "BLACKOUT" / "WHITEOUT" with a line that carries NO
+    direction use filter_one_line_bw (direction derived from
+    T-1); a BW line WITH a direction is checked with the
+    fixed-direction logic below — be lenient, don't reject a
+    usable line."""
+    mode = (mode or "OTC").upper()
+    if mode in ("BLACKOUT", "WHITEOUT") and not line.get("direction"):
+        return filter_one_line_bw(db, line, days, pct, today, mode)
     win_rate, votes, pat = _win_rate_and_pattern(
         db, line["asset"], line["hhmm"], line["direction"], days, today)
     if win_rate is None:
         return False, (line, None, None, False, "no data")
-    pattern, t1_calls, t1_puts = pat
+    pattern, t1_calls, t1_puts, _blackout, _whiteout = pat
     # Pattern check: the line's direction must match the
     # direction the dominant Blackout/Whiteout pattern predicts.
     pattern_ok = True
@@ -165,18 +299,21 @@ def filter_one_line(db, line, days, pct, today):
     return True, (line, win_rate, pattern, True, "")
 
 
-def filter_signals_by_db(db, lines, days, pct, today=None):
+def filter_signals_by_db(db, lines, days, pct, today=None, mode="OTC"):
     """Filter parsed signal lines against the DB. Returns
     (kept, stats) where kept is the list of kept line dicts (same
     order as the input) and stats is {"total", "kept", "dropped",
     "no_data", "details": [(line, win_rate, pattern, kept, reason)]}.
-    """
+    mode (Fix 34) is passed through to filter_one_line: lines
+    without a direction are only meaningful in BLACKOUT/WHITEOUT
+    mode. A kept Blackout/Whiteout line carries its derived
+    direction in line["direction"]."""
     today = today or _today_str()
     kept = []
     details = []
     no_data = 0
     for line in lines:
-        ok, detail = filter_one_line(db, line, days, pct, today)
+        ok, detail = filter_one_line(db, line, days, pct, today, mode)
         if ok:
             kept.append(line)
         elif detail[4] == "no data":
@@ -198,15 +335,29 @@ def progress_bar(pct):
     return "█" * filled + "░" * (10 - filled) + f" {pct:.0f}%"
 
 
-def format_filter_result(kept, stats, days, pct):
+def format_filter_result(kept, stats, days, pct, mode="OTC"):
     """The kept lines in exactly the input's format, plus a summary.
     The kept lines are returned as plain text (the caller wraps them
-    in a monospace code block, as the input list is shown)."""
+    in a monospace code block, as the input list is shown). In
+    BLACKOUT/WHITEOUT mode (Fix 34) each kept line shows its derived
+    direction plus a small mode marker, e.g.
+    "BTCUSD-OTC,10:02 M1 PUT — BLACKOUT", and the summary names
+    the mode."""
+    mode = (mode or "OTC").upper()
     if kept:
-        lines = [f"{s['asset']},{s['hhmm']} M1 {s['direction']}" for s in kept]
+        lines = []
+        for s in kept:
+            ln = f"{s['asset']},{s['hhmm']} M1 {s['direction']}"
+            if mode in ("BLACKOUT", "WHITEOUT"):
+                ln += f" — {mode}"
+            lines.append(ln)
         body = "\n".join(lines)
     else:
         body = "No signals passed the filter."
+    if mode in ("BLACKOUT", "WHITEOUT"):
+        scope = f"{mode.title()}, {days} days, win >= {pct}%"
+    else:
+        scope = f"{days} days, win >= {pct}%"
     summary = (f"\n\nFiltered: {stats['kept']}/{stats['total']} kept "
-               f"({days} days, win >= {pct}%)")
+               f"({scope})")
     return body + summary

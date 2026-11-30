@@ -55,8 +55,9 @@ from .signal_engine import (
     ema,
     format_signals_list,
     generate_futures_signals,
+    generate_futures_signals_from_stats,
     generate_prev_minute_signals,
-    load_days_for_assets,
+    generate_prev_minute_signals_from_stats,
     load_days_from_db,
     load_json_candles,
     majority_vote,
@@ -68,8 +69,11 @@ from .text_tools import convert_timezone, format_signal_list
 
 # Premium animated warning (CARDERS pack) — a <tg-emoji> tag, so every
 # send site that includes DISCLAIMER must pass parse_mode="HTML"
-# (start, menu_market, menu_about, _run_futures x2 via
-# _html_mode, _run_ai_signal).
+# (menu_market, menu_about, _run_futures x2 via _html_mode,
+# _run_ai_signal). Fix 35 (2026-11-30): the /start welcome no longer
+# shows DISCLAIMER — the constant is kept only so the no-owner-name
+# check in tests/test_member_release.py still has something to assert
+# on; nothing sends it on /start any more.
 DISCLAIMER = f"{pe('warning')} No signal guarantees profit. Signals are based on past patterns."
 CONTACT_LINE = f"{pe('message')} Contact for more: <a href=\"https://t.me/LittleMatrix\">@LittleMatrix</a>"
 
@@ -1409,7 +1413,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (f"{pe('diamond')}{pe('lightning')} BLUE FISH PRIME — Trading Terminal {pe('sparkle')}\n"
             f"Created by LITTLE MATRIX {pe('crown')}\n"
             f"Pick a tool below to start. {pe('fire')}\n"
-            f"{CONTACT_LINE}\n\n" + DISCLAIMER)
+            f"{CONTACT_LINE}")
     if update.message:
         await update.message.reply_text(text, reply_markup=main_keyboard(admin=_is_admin(user.id)),
                                         parse_mode="HTML")
@@ -1491,6 +1495,13 @@ def _futures_time_keyboard():
 
 def _futures_time_text():
     return f"{pe('pin')} Choose a time window (UTC+6) — or set your own:"
+
+
+def _backtest_mode_label(mode):
+    """Display label for a Backtest Lab mode (Fix 34)."""
+    return {"OTC": "OTC", "BLACKOUT": "Blackout",
+            "WHITEOUT": "Whiteout", "REAL": "Real Market"}.get(
+                (mode or "OTC").upper(), "OTC")
 
 
 async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2141,14 +2152,45 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "menu_backtest":
         # Backtest Lab (Fix 32, 2026-11-30): this IS the old Signal
         # Filter, renamed — the old hand-typed Backtest Lab is gone.
+        # Fix 34 (2026-11-30): pick the signal type FIRST — OTC,
+        # Blackout, Whiteout or Real Market — then paste the list.
         # The list's assets are analysed from the DB (win % + trend
         # + Blackout/Whiteout), days and % are asked, and only the
         # signals that pass are kept.
-        context.user_data["flow"] = "backtest_list"
+        kb = [[_btn("OTC", "backtest_mode_OTC", icon="mode_otc"),
+               _btn("Blackout", "backtest_mode_BLACKOUT",
+                    icon="mode_blackout")],
+              [_btn("Whiteout", "backtest_mode_WHITEOUT",
+                    icon="mode_whiteout"),
+               _btn("Real Market", "backtest_mode_REAL", icon="mode_real")],
+              [_btn("Back", "menu_main", icon="back")]]
         await query.edit_message_text(
             f"{pe('chart')}{pe('diamond')} Backtest Lab {pe('search')}\n\n"
-            "Send the signal list to filter. Each line looks like:\n"
-            "BTCUSD-OTC,09:02 M1 CALL",
+            "Which signal type do you want to backtest?",
+            reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
+        return
+    if data.startswith("backtest_mode_"):
+        # Fix 34: the signal type is chosen — now ask for the list.
+        # Blackout/Whiteout lines carry no CALL/PUT (the direction
+        # comes from the previous minute's candle), OTC / Real
+        # Market lines do.
+        mode = data.rsplit("_", 1)[1].upper()
+        if mode not in ("OTC", "BLACKOUT", "WHITEOUT", "REAL"):
+            mode = "OTC"
+        context.user_data["backtest_mode"] = mode
+        context.user_data["flow"] = "backtest_list"
+        label = _backtest_mode_label(mode)
+        if mode in ("BLACKOUT", "WHITEOUT"):
+            prompt = ("Send the signal list to filter. Each line looks like:\n"
+                      "USDARS-OTC,09:07 M1\n\n"
+                      "No CALL/PUT needed — the direction comes from the "
+                      "previous minute's candle.")
+        else:
+            prompt = ("Send the signal list to filter. Each line looks like:\n"
+                      "BTCUSD-OTC,09:02 M1 CALL")
+        await query.edit_message_text(
+            f"{pe('chart')}{pe('diamond')} Backtest Lab — {label} {pe('search')}\n\n"
+            + prompt,
             reply_markup=back_keyboard(), parse_mode="HTML")
         return
     if data.startswith("backtest_days_"):
@@ -2609,32 +2651,48 @@ def _fs_chunk_mode(text):
 
 async def _send_futures_chunks(editor, chat_id, context, texts, first_markup):
     """Send an FS result's chunks: edit the tapped / working message
-    with the first chunk (which carries the header + Refresh), then
-    send the remaining chunks as their own messages (each carries
-    only packed signal lines, the last one the footer). `editor` is
-    the bound edit method of the first message
-    (query.edit_message_text / working.edit_text). Returns nothing;
-    never raises (a failed extra chunk must not hide the first
-    one)."""
+    with the first chunk, then send the remaining chunks as their
+    own messages (each carries only packed signal lines, the last
+    one the footer). Fix 36 (the owner, 2026-11-30): the keyboard
+    (Refresh + Back to Menu) goes on the LAST chunk, not the first
+    — before this it sat on the first message in the MIDDLE of the
+    list, with more signals arriving after it. `editor` is the bound
+    edit method of the first message (query.edit_message_text /
+    working.edit_text). Returns the message id of the message that
+    ends up carrying the keyboard, or None when the keyboard is on
+    the edited first message (single chunk) or the last send failed
+    (callers fall back to the original message id); never raises (a
+    failed extra chunk must not hide the first one)."""
     first = texts[0] if texts else ""
+    single = len(texts) <= 1
+    # If no follow-up message can be sent (no chat id) the keyboard
+    # has nowhere else to go, so it stays on the first edit.
+    kb_on_first = single or chat_id is None
     try:
-        await editor(first, reply_markup=first_markup,
+        await editor(first, reply_markup=first_markup if kb_on_first else None,
                      parse_mode=_fs_chunk_mode(first))
     except Exception:
-        return
-    if chat_id is None:
-        return
-    for part in texts[1:]:
+        return None
+    if chat_id is None or single:
+        return None
+    last_mid = None
+    for i, part in enumerate(texts[1:]):
+        is_last = i == len(texts) - 2
         try:
-            await context.bot.send_message(
+            msg = await context.bot.send_message(
                 chat_id=chat_id, text=part,
+                reply_markup=first_markup if is_last else None,
                 parse_mode=_fs_chunk_mode(part))
+            if is_last:
+                last_mid = getattr(msg, "message_id", None)
         except Exception:
-            pass
+            if is_last:
+                last_mid = None
+    return last_mid
 
 
 def _filter_win_rate(signals, min_wr, days_data_by_asset=None,
-                     is_bw=False):
+                     is_bw=False, stats_by_asset=None):
     """Fix 30 — Backtest Lab (filter) win% check on FS candidate signals.
 
     Keeps only signals whose win rate over the SELECTED days is >=
@@ -2662,9 +2720,29 @@ def _filter_win_rate(signals, min_wr, days_data_by_asset=None,
     "no data"). The BW direction logic itself (against / with the
     T-1 trend) is untouched — this filter is added on top of it.
     When no days data is given (live/sample branch, 1-day data),
-    the dict win_rate is used (1.0 there, so mostly a no-op)."""
-    if not is_bw or not days_data_by_asset:
+    the dict win_rate is used (1.0 there, so mostly a no-op).
+
+    Fix 33: the db-mode path now passes `stats_by_asset` (the
+    get_minute_stats() aggregation) instead of days data. The
+    recomputation is exactly equivalent: wins = calls if the
+    signal direction is CALL else puts, votes = calls + puts —
+    the same per-day T-candle direction count the old code did,
+    read off the aggregated counts instead of the raw candles."""
+    if not is_bw or (not days_data_by_asset and stats_by_asset is None):
         kept = [s for s in signals if s.get("win_rate", 0.0) >= min_wr]
+        return kept, len(signals) - len(kept)
+    if stats_by_asset is not None:
+        # Fix 33: win% from the aggregated T-minute (calls, puts).
+        kept = []
+        for s in signals:
+            st = stats_by_asset.get(s["asset"], {}).get(s["hhmm"])
+            if not st:
+                continue
+            wins = (st["calls"] if s["direction"] == "CALL"
+                    else st["puts"])
+            votes = st["calls"] + st["puts"]
+            if votes and wins / votes >= min_wr:
+                kept.append(s)
         return kept, len(signals) - len(kept)
     # BW: per-asset, per-day lookup of the T candle's direction.
     lookups = {}
@@ -2718,7 +2796,11 @@ async def _compute_futures_text_db(context, start, end):
     run directly on the event loop, freezing every other user while
     one generation ran. It now runs in a worker thread
     (asyncio.to_thread) on its own DB connection, so the event loop
-    stays free for other users' buttons. Only a snapshot of this
+    stays free for other users' buttons. Fix 33: the heavy
+    aggregation itself moved into SQL (get_minute_stats), so the
+    worker thread's Python work is small and the GIL is mostly
+    free — the thread that used to starve the loop no longer has
+    ~1M candles of Python loops to run. Only a snapshot of this
     user's user_data crosses into the thread (lists copied, so the
     live dict can never be mutated under the compute); the
     "Generating signals..." progress edits stay on the event loop
@@ -2747,10 +2829,15 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
     max 6/hour), tiered ranking (90%+ first), 7-min gap enforced,
     sparse hours filled with slightly lower-% signals down to
     max(typed% - 20, 60%). Blackout/whiteout use the T-1 engine
-    (see signal_engine.generate_prev_minute_signals) and print
-    WITHOUT a direction. The result follows the owner's template
-    exactly: no Assets/Dates/Days line, no Time/Source line, no
-    Signals-count line, no disclaimer, no Generated line."""
+    (see signal_engine.generate_prev_minute_signals_from_stats) and print
+    WITHOUT a direction. Fix 33: the candles are NO LONGER loaded
+    into Python at all — CandleDB.get_minute_stats() aggregates
+    per-(asset, HH:MM) calls/puts + representative candle in ONE
+    SQL query, and the stats engines mirror the old raw-candle
+    engines exactly on that aggregation. The result follows the
+    owner's template exactly: no Assets/Dates/Days line, no
+    Time/Source line, no Signals-count line, no disclaimer, no
+    Generated line."""
     asset = user_data.get("fs_asset", "USDMXN_otc")
     if isinstance(asset, list) and len(asset) == 1:
         # One picked asset behaves exactly like the old single pick
@@ -2773,22 +2860,23 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
     # (wr defaults to min_wr).
     floor_wr = max(pct - 20, 60) / 100.0
 
-    def _gen(a, dates, wr=None, days_data=None):
-        """Generate for one asset. `days_data` is preloaded candles
-        (Fix 28: the multi-asset path loads all assets in ONE query
-        and passes each asset's days in); when None the days are
-        loaded here (one batched query — see load_days_from_db).
-        The pure engine functions are used either way, so the
-        signals are identical to the old _from_db calls."""
+    def _gen(a, dates, wr=None, stats=None):
+        """Generate for one asset from its SQL-aggregated minute
+        stats (Fix 33: {hhmm: {calls, puts, rep, rep_voting}}).
+        The stats engines mirror the old raw-candle engines
+        exactly, so the signals are identical to the old
+        load-days + generate path."""
         if wr is None:
             wr = min_wr
-        if days_data is None:
-            days_data = load_days_from_db(db, a, dates)
+        if stats is None:
+            stats = {}
         if is_bw:
-            return generate_prev_minute_signals(
-                days_data, a, start, end, mode=bw_mode, min_win_rate=wr)
-        return generate_futures_signals(
-            days_data, a, start, end, min_win_rate=wr, apply_gap=False)
+            return generate_prev_minute_signals_from_stats(
+                stats, a, start, end, mode=bw_mode, min_win_rate=wr,
+                n_days=len(dates))
+        return generate_futures_signals_from_stats(
+            stats, a, start, end, min_win_rate=wr, apply_gap=False,
+            n_days=len(dates))
 
     # Multi-asset selection: a list of assets, or "ALL" for every asset
     # in this mode. Both go through the cross-asset filter (Fix 24:
@@ -2810,13 +2898,14 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
         all_dates = db.get_dates()
         completed = [d for d in all_dates if d < today] or all_dates
         dates = completed[-days:]
-        # Fix 28: load every asset's days in ONE query instead of
-        # one query per (asset, date).
-        all_days = load_days_for_assets(db, db_assets, dates)
+        # Fix 33: ONE SQL aggregation for every asset+date (no raw
+        # candles cross into Python at all) instead of Fix 28's
+        # one batched raw-candle load.
+        all_stats = db.get_minute_stats(db_assets, dates, start, end)
         all_signals = []
         for a in db_assets:
             all_signals.extend(_gen(a, dates, floor_wr,
-                                    days_data=all_days[a]))
+                                    stats=all_stats.get(a, {})))
         if not all_signals:
             return (f"{pe('cross')} No signals found after the filter.\n"
                     "Try another window, or wait for the next collection run.")
@@ -2830,9 +2919,11 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
         # Fix 30: Backtest Lab filter win% check on top (after the
         # round-robin, so the hour distribution is preserved).
         # Sparse-hour fills below the typed % are dropped here.
+        # Fix 33: the BW recomputation reads the aggregated
+        # T-minute (calls, puts) instead of the raw days data.
         kept, _removed = _filter_win_rate(
-            kept, min_wr,
-            all_days if is_bw else None, is_bw)
+            kept, min_wr, None, is_bw,
+            stats_by_asset=all_stats if is_bw else None)
         if not kept:
             return (f"{pe('cross')} No signals found after the filter.\n"
                     "Try another window, or wait for the next collection run.")
@@ -2847,13 +2938,16 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
         return (f"{pe('cross')} No candles for {display_asset(asset)} in the database yet.\n"
                 "The backfill collects the last 5 days first. "
                 "Please try again in a bit.")
-    # Fix 30: load the days once so the BW win% recomputation can
-    # reuse the same preloaded data (no extra DB query).
-    single_days = load_days_from_db(db, asset, dates)
-    signals = _gen(asset, dates, days_data=single_days)
+    # Fix 33: the single-asset path also reads the SQL aggregation
+    # (no raw candles into Python); the BW win% recomputation reads
+    # the same aggregated stats. The diagnostics path below still
+    # loads raw candles (only when 0 signals — unchanged).
+    single_stats = db.get_minute_stats([asset], dates, start, end)
+    single_stats = single_stats.get(asset, {})
+    signals = _gen(asset, dates, stats=single_stats)
     signals, _removed = _filter_win_rate(
-        signals, min_wr,
-        {asset: single_days} if is_bw else None, is_bw)
+        signals, min_wr, None, is_bw,
+        stats_by_asset={asset: single_stats} if is_bw else None)
     lines = [f"<code>{ln}</code>" for ln in
              format_signals_list(signals, show_direction=not is_bw)]
     if not lines:
@@ -3047,9 +3141,13 @@ async def _run_futures(query, context, start, end, animate=True):
     parts = split_message(text)
     chat_id = (getattr(query.message, "chat_id", None)
                if query.message else None)
-    await _send_futures_chunks(query.edit_message_text, chat_id,
-                               context, parts, _refresh_keyboard())
-    _store_result_spec(context, query,
+    kb_mid = await _send_futures_chunks(query.edit_message_text, chat_id,
+                                        context, parts, _refresh_keyboard())
+    # Fix 36: the keyboard now sits on the LAST chunk, so the
+    # refresh spec is keyed by that message's id when there is
+    # one; None means the single-chunk case (keyboard on the
+    # edited first message, i.e. query's message id).
+    _store_result_spec(context, kb_mid if kb_mid is not None else query,
                        ("fs", asset, days, mode, pct, start, end))
 
 
@@ -3972,9 +4070,12 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # Fix 22 (the owner, 2026-11-29): the full list is always
         # shown — split it across as many messages as it takes.
         parts = split_message(result)
-        await _send_futures_chunks(working.edit_text, working.chat_id,
-                                   context, parts, _refresh_keyboard())
-        _store_result_spec(context, working.message_id,
+        kb_mid = await _send_futures_chunks(working.edit_text, working.chat_id,
+                                            context, parts, _refresh_keyboard())
+        # Fix 36: keyboard sits on the LAST chunk — key the refresh
+        # spec by that message's id when there is one; None means
+        # the single-chunk case (keyboard on the working message).
+        _store_result_spec(context, kb_mid if kb_mid is not None else working.message_id,
                            ("fs", context.user_data.get("fs_asset", "USDMXN_otc"),
                             context.user_data.get("fs_days", 1),
                             context.user_data.get("fs_mode", "OTC FS"),
@@ -4062,13 +4163,27 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if flow == "backtest_list":
         # The pasted signal list: parse each line, then ask how many
-        # days of history to analyse.
-        lines = [p for p in (parse_line(x) for x in text.splitlines()) if p]
+        # days of history to analyse. Fix 34: OTC / Real Market
+        # lines need a direction — a direction-less line in those
+        # modes is not a signal line. Blackout / Whiteout lines
+        # carry no direction (it comes from T-1).
+        mode = context.user_data.get("backtest_mode", "OTC")
+        lines = []
+        for x in text.splitlines():
+            p = parse_line(x)
+            if not p:
+                continue
+            if mode in ("OTC", "REAL") and not p.get("direction"):
+                continue
+            lines.append(p)
         if not lines:
+            example = ("BTCUSD-OTC,09:02 M1 CALL"
+                       if mode in ("OTC", "REAL")
+                       else "USDARS-OTC,09:07 M1")
             await update.message.reply_text(
                 f"{pe('warning')} I could not read any signal lines. "
                 "Send the list again — each line like "
-                "BTCUSD-OTC,09:02 M1 CALL.", parse_mode="HTML")
+                f"{example}.", parse_mode="HTML")
             return
         context.user_data["backtest_lines"] = lines
         context.user_data["flow"] = "backtest_days"
@@ -4100,6 +4215,7 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         lines = context.user_data.get("backtest_lines", [])
         days = context.user_data.get("backtest_days", 3)
+        mode = context.user_data.get("backtest_mode", "OTC")
         context.user_data["flow"] = None
         if not lines:
             await update.message.reply_text(
@@ -4124,7 +4240,12 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         no_data = 0
         last_shown = -1
         for i, line in enumerate(lines):
-            ok, detail = filter_one_line(_db(), line, days, pct, today)
+            # Fix 34: the mode rides along — a Blackout/Whiteout
+            # line without a direction is checked by its T-1
+            # logic; a kept one carries its derived direction on
+            # the line dict, so the result shows it.
+            ok, detail = filter_one_line(_db(), line, days, pct, today,
+                                         mode)
             if ok:
                 kept.append(line)
             elif detail[4] == "no data":
@@ -4142,9 +4263,9 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         stats = {"total": len(lines), "kept": len(kept),
                  "dropped": len(lines) - len(kept), "no_data": no_data,
                  "details": details}
-        body = format_filter_result(kept, stats, days, pct)
+        body = format_filter_result(kept, stats, days, pct, mode)
         parts = split_message(
-            f"{pe('chart')}{pe('diamond')} Backtest Lab Results:\n{DIVIDER}\n\n"
+            f"{pe('chart')}{pe('diamond')} Backtest Lab Results — {_backtest_mode_label(mode)}:\n{DIVIDER}\n\n"
             f"<code>{body}</code>")
         await working.edit_text(parts[0], reply_markup=back_keyboard(),
                                 parse_mode="HTML")

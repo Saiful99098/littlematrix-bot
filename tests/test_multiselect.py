@@ -533,7 +533,9 @@ def test_backtest_lab_filter():
     days and % are asked, only the passing lines are kept, and a
     download-style progress bar is shown while filtering.
     Fix 32 (2026-11-30): the filter was renamed Backtest Lab
-    (menu_backtest / backtest_days_) — the flow is unchanged."""
+    (menu_backtest / backtest_days_) — the flow is unchanged.
+    Fix 34 (2026-11-30): a mode picker comes first — OTC /
+    Blackout / Whiteout / Real Market — then the paste prompt."""
     import bot.handlers as handlers
     db, tmp = _tmp_db()
     _seed_backtest_days(db)
@@ -543,6 +545,7 @@ def test_backtest_lab_filter():
         ctx = FakeContext()
         q = FakeQuery("menu_backtest")
         _drive(ctx, q, "menu_backtest")
+        _drive(ctx, q, "backtest_mode_OTC")
         assert "Send the signal list" in q.texts[-1], q.texts[-1]
         upd = _send_text(ctx, "BTCUSD-OTC,09:00 M1 CALL\n"
                               "BTCUSD-OTC,09:00 M1 PUT\n"

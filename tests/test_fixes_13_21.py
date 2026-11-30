@@ -147,6 +147,13 @@ class FakeBot:
         self.photos = []  # (chat_id, png_bytes, caption)
         self.messages = []  # (chat_id, text)
         self.edits = []  # (chat_id, message_id, text)
+        # Fix 36: reply_markup + message id per send_message, parallel
+        # to `messages` — so tests can check which sent message
+        # carries a keyboard (the FS Refresh button lives on the
+        # LAST chunk now, not the first).
+        self.sent_markups = []
+        self.sent_mids = []
+        self._next_mid = 500
 
     async def get_chat_member(self, chat_id, user_id):
         return FakeMember()
@@ -157,7 +164,11 @@ class FakeBot:
 
     async def send_message(self, chat_id, text, **kwargs):
         self.messages.append((chat_id, text))
-        return None
+        self.sent_markups.append(kwargs.get("reply_markup"))
+        msg = FakeMessage(self._next_mid, chat_id)
+        self.sent_mids.append(msg.message_id)
+        self._next_mid += 1
+        return msg
 
     async def edit_message_text(self, chat_id, message_id, text,
                                 reply_markup=None, parse_mode=None):
