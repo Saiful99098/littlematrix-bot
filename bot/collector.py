@@ -19,11 +19,12 @@ Anti-429 design (agreed with the owner):
   where the last run stopped instead of starting over from asset 1.
 
 Runs:
-- Backfill (once, on startup, background task): the last 5
-  completed days (full Dhaka days each) for all open assets,
+- Backfill (once, on startup, and once a day after midnight
+  Dhaka — Fix 53): the last BACKFILL_DAYS completed days (30
+  since Fix 52; full Dhaka days each) for all open assets,
   plus today 00:00-now — so CHECKER can verify today's signals.
   One get_historical_candles() call per asset covers the whole
-  5-day span; days are split locally.
+  span; days are split locally. Only missing dates are fetched.
 - Incremental (every COLLECTOR_INTERVAL_SECONDS, 30 min since
   2026-11-27): the last interval + 10 min overlap for all open
   assets.
@@ -862,11 +863,56 @@ def log_status_summary(db, prefix="collector status"):
                 s["quotex_session"])
 
 
+def _utc_iso_to_dhaka_date(iso_str):
+    """Dhaka date (YYYY-MM-DD) of a stored UTC 'YYYY-MM-DD HH:MM:SS' string.
+
+    last_backfill is stored as UTC (utc_iso), but "today" is a Dhaka
+    date — comparing the raw [:10] (UTC date) against the Dhaka date
+    is wrong for 00:00-06:00 Dhaka (18:00-24:00 UTC the day before):
+    a backfill that ran at 00:30 Dhaka would look like "yesterday"
+    and run again every cycle until 06:00. The daily auto-backfill
+    (Fix 53) runs exactly in that window, so compare Dhaka dates.
+    Returns None when the string does not parse.
+    """
+    try:
+        dt = datetime.strptime(iso_str, "%Y-%m-%d %H:%M:%S").replace(
+            tzinfo=timezone.utc)
+        return dt.astimezone(DHAKA).strftime("%Y-%m-%d")
+    except Exception:
+        return None
+
+
+def _backfill_already_done_today(db, now=None):
+    """True when the backfill already ran today (Dhaka date).
+
+    The same three conditions as the startup skip-check (Fix 53
+    factors it out so the daily auto-backfill in the loop uses the
+    identical rule): backfill_done is "true", the window version
+    matches, and last_backfill is today's Dhaka date. A DB read
+    error is treated as "done" — a broken state read must never
+    start a backfill on its own (the loop keeps running).
+    """
+    now = now or dhaka_now()
+    try:
+        done = db.get_state("backfill_done") == "true"
+        window_ok = db.get_state("backfill_window") == BACKFILL_WINDOW
+        last_bf = db.get_state("last_backfill")
+    except Exception as exc:  # noqa: BLE001 - never let a state read start work
+        logger.warning("collector: could not read backfill state: %s", exc)
+        return True
+    return bool(done and window_ok and last_bf
+                and _utc_iso_to_dhaka_date(last_bf) == now.strftime("%Y-%m-%d"))
+
+
 # ---------------------------------------------------------------------------
 # Background loop (started from main.py post_init)
 # ---------------------------------------------------------------------------
 async def collector_loop(db=None, session_factory=None, sleep=None, bot=None):
     """Backfill once, then an incremental run every COLLECTOR_INTERVAL_SECONDS, forever.
+
+    Plus a daily auto-backfill after midnight Dhaka (Fix 53): each
+    cycle, if the backfill has not run today, it starts as a
+    background task — the incremental runs keep going, never blocked.
 
     session_factory: callable returning a SharedQuotexSession
     (tests inject a fake one). sleep: awaitable seconds (tests inject
@@ -916,10 +962,11 @@ async def collector_loop(db=None, session_factory=None, sleep=None, bot=None):
     # The backfill also re-runs when the window version changed
     # (e.g. half-day -> full-day), so the missing half of every day
     # gets collected instead of being skipped as "done".
-    done = db.get_state("backfill_done") == "true"
-    window_ok = db.get_state("backfill_window") == BACKFILL_WINDOW
-    last_bf = db.get_state("last_backfill")
-    if done and window_ok and last_bf and last_bf[:10] == dhaka_now().strftime("%Y-%m-%d"):
+    if _backfill_already_done_today(db):
+        try:
+            last_bf = db.get_state("last_backfill")
+        except Exception:
+            last_bf = "?"
         logger.info("collector: backfill already done today (%s), skipping", last_bf)
     else:
         try:
@@ -949,7 +996,60 @@ async def collector_loop(db=None, session_factory=None, sleep=None, bot=None):
         if result is True:
             log_status_summary(db, "collector: backfill done")
 
+    async def _auto_backfill_runner():
+        """One background daily auto-backfill run (Fix 53).
+
+        Same 429 rule as the startup path: rest 10 minutes, retry
+        once, then stop until tomorrow. A transient failure (e.g.
+        403) also gets one retry after a short wait. Never raises —
+        the loop must keep running even if the backfill fails.
+        Returns the _one_run result (True / "rate_limited" / False).
+        """
+        try:
+            result = await _one_run("backfill")
+        except Exception as exc:
+            logger.warning("collector: auto backfill run crashed: %s", exc)
+            result = False
+        if result == "rate_limited":
+            logger.info("collector: auto backfill hit 429, retrying in %d minutes",
+                        config.COLLECTOR_429_RETRY_MINUTES)
+            await sleep(retry_wait)
+            try:
+                result = await _one_run("backfill")
+            except Exception as exc:
+                logger.warning("collector: auto backfill retry crashed: %s", exc)
+                result = False
+            if result == "rate_limited":
+                logger.warning("collector: auto backfill hit 429 again, "
+                               "will retry tomorrow")
+        if result is False:
+            logger.info("collector: auto backfill failed (e.g. login 403), "
+                        "retrying once in %d seconds",
+                        config.COLLECTOR_FAILED_RUN_RETRY_SECONDS)
+            await sleep(config.COLLECTOR_FAILED_RUN_RETRY_SECONDS)
+            try:
+                result = await _one_run("backfill")
+            except Exception as exc:
+                logger.warning("collector: auto backfill retry crashed: %s", exc)
+                result = False
+        if result is True:
+            log_status_summary(db, "collector: auto backfill done")
+        return result
+
     # --- then every COLLECTOR_INTERVAL_SECONDS, forever ---
+    # Daily auto-backfill (Fix 53): the backfill used to run only on
+    # startup, so a bot that stayed up across midnight never filled
+    # the missing old days (the owner, 2026-11-30: Fix 52's 30-day
+    # backfill was skipped on deploy because it had already run that
+    # day). Each cycle, if the backfill has not run today (Dhaka
+    # date), start it as a background task — the incremental runs
+    # keep going and are never blocked by it. At most one
+    # auto-backfill runs at a time (guard); a failed run is not
+    # retried until tomorrow (no hammering); the "already done"
+    # skip is logged at most once a day.
+    auto_bf_task = None
+    auto_bf_failed_for = None
+    auto_bf_skip_logged_for = None
     while True:
         await sleep(interval)
         try:
@@ -977,3 +1077,37 @@ async def collector_loop(db=None, session_factory=None, sleep=None, bot=None):
                 result = await _one_run("incremental")
             except Exception as exc:
                 logger.warning("collector: incremental retry crashed: %s", exc)
+        # --- daily auto-backfill check (Fix 53) ---
+        # Runs after the incremental, so the time-sensitive run is
+        # never delayed by it. The backfill itself runs as a
+        # background task (it can take hours for 30 days).
+        if auto_bf_task is not None and auto_bf_task.done():
+            if auto_bf_task.cancelled():
+                _bf_result = False
+            else:
+                try:
+                    _bf_result = auto_bf_task.result()
+                except Exception:
+                    _bf_result = False
+            if _bf_result is not True:
+                # Failed (429 again, or a transient error): do not
+                # hammer Quotex — try again tomorrow, not next cycle.
+                auto_bf_failed_for = dhaka_now().strftime("%Y-%m-%d")
+            auto_bf_task = None
+        if auto_bf_task is None:
+            today = dhaka_now().strftime("%Y-%m-%d")
+            if auto_bf_failed_for == today:
+                pass  # failed today already; try again tomorrow
+            elif _backfill_already_done_today(db):
+                if auto_bf_skip_logged_for != today:
+                    logger.info("collector: auto backfill already done "
+                                "today, skipping")
+                    auto_bf_skip_logged_for = today
+            else:
+                try:
+                    last_bf = db.get_state("last_backfill")
+                except Exception:
+                    last_bf = "?"
+                logger.info("collector: auto backfill starting — last "
+                            "backfill was %s", last_bf)
+                auto_bf_task = asyncio.create_task(_auto_backfill_runner())

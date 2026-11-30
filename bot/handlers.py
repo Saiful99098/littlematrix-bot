@@ -4415,6 +4415,10 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                _btn("8 Days", "backtest_days_8", icon="days"),
                _btn("9 Days", "backtest_days_9", icon="days"),
                _btn("10 Days", "backtest_days_10", icon="days")],
+              [_btn("15 Days", "backtest_days_15", icon="days"),
+               _btn("20 Days", "backtest_days_20", icon="days"),
+               _btn("25 Days", "backtest_days_25", icon="days"),
+               _btn("30 Days", "backtest_days_30", icon="days")],
               [_btn("Back", "menu_main", icon="back")]]
         await update.message.reply_text(
             f"{pe('chart')}{pe('diamond')} Backtest Lab — {len(lines)} line(s) {pe('search')}\n\n"

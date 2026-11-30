@@ -170,7 +170,10 @@ def test_fix29_intro_and_days_picker():
         assert rows[1] == ["backtest_days_6", "backtest_days_7",
                            "backtest_days_8", "backtest_days_9",
                            "backtest_days_10"], rows
-        assert rows[2] == ["menu_main"], rows
+        # Fix 53: 15/20/25/30 row, Back moves to row 4.
+        assert rows[2] == ["backtest_days_15", "backtest_days_20",
+                           "backtest_days_25", "backtest_days_30"], rows
+        assert rows[3] == ["menu_main"], rows
         labels = [b.text for row in kb.inline_keyboard for b in row]
         assert labels[:10] == ["1 Day", "2 Days", "3 Days", "4 Days",
                                "5 Days", "6 Days", "7 Days", "8 Days",
