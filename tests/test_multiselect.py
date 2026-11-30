@@ -559,7 +559,10 @@ def test_backtest_lab_filter():
         working_texts = upd2.message.working.texts
         assert any("Filtering..." in t for t in working_texts), working_texts
         result = working_texts[-1]
-        assert "Backtest Lab Results" in result, result
+        # Fix 37: no "Backtest Lab Results" title — the result
+        # starts directly with the kept lines in pasted format.
+        assert "Backtest Lab Results" not in result, result
+        assert result.startswith("<code>BTCUSD-OTC,09:00 M1 CALL"), result
         assert "BTCUSD-OTC,09:00 M1 CALL" in result, result
         assert "BTCUSD-OTC,09:00 M1 PUT" not in result, result
         assert "BTCUSD-OTC,09:05 M1 PUT" not in result, result

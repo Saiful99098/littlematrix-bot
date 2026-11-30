@@ -10,8 +10,10 @@ direction — the direction is derived from the T-1 candle
 (Blackout = opposite T-1, Whiteout = same as T-1) and the win%
 is how often T went that way over the selected days. A BW line
 WITH a direction is still accepted (fixed-direction logic).
-Kept BW lines show the derived direction plus a mode marker,
-e.g. "BTCUSD-OTC,10:02 M1 PUT — BLACKOUT".
+Fix 37: kept BW lines are shown exactly as pasted — no derived
+direction, no mode marker ("BTCUSD-OTC,10:02 M1"); the derived
+direction is used only inside the filter and is no longer
+written back onto the line.
 
 Fix 35 — the /start welcome no longer shows the DISCLAIMER
 ("No signal guarantees profit..."); the message ends at the
@@ -22,7 +24,10 @@ Covered here:
 a) parse_line accepts lines with and without CALL/PUT.
 b) OTC lines filter exactly as before (win% + pattern + trend).
 c) A Blackout line without a direction is kept when T went
-   opposite T-1 on enough days; the derived direction is shown.
+   opposite T-1 on enough days; the derived direction is used
+   only inside the filter (Fix 37: not written back, and the
+   formatted result shows the line exactly as pasted, no
+   direction, no marker).
 d) A Whiteout line without a direction is kept when T went the
    same as T-1 on enough days.
 e) A Blackout line is dropped when Whiteout dominates (and a
@@ -32,7 +37,9 @@ f) A BW line WITH a direction is accepted (kept when it agrees,
 g) Handler: OTC mode rejects a direction-less list; the mode
    picker shows all 4 modes with per-mode prompts.
 h) Handler end to end (Blackout): paste -> days -> % -> results
-   show the derived direction + BLACKOUT marker.
+   show the line exactly as pasted (Fix 37: no derived
+   direction, no marker, no "Backtest Lab Results" title) and
+   the 1/1 summary.
 i) Trend check for BW lines: today's T-1 gives the direction
    for the trend check; a missing/DOJI T-1 skips it.
 j) Fix 35: the /start welcome has no DISCLAIMER line.
@@ -197,17 +204,19 @@ def test_blackout_line_no_direction_kept():
                                      "BLACKOUT")
         assert ok, detail
         assert detail[1] == 1.0 and detail[2] == "BLACKOUT", detail
-        assert line["direction"] == "PUT", line  # derived
+        # Fix 37: the derived direction is not written back.
+        assert line["direction"] is None, line
         body = format_filter_result(
             [line], {"total": 1, "kept": 1, "dropped": 0, "no_data": 0,
                      "details": [detail]}, 4, 70, "BLACKOUT")
-        assert "BTCUSD-OTC,10:02 M1 PUT — BLACKOUT" in body, body
+        assert "BTCUSD-OTC,10:02 M1\n" in body, body
+        assert "PUT" not in body, body
+        assert "— BLACKOUT" not in body, body
         assert "(Blackout, 4 days, win >= 70%)" in body, body
     finally:
         tmp.cleanup()
     print("PASS c) BLACKOUT no-direction line kept (4/4 opposite "
-          "T-1); derived PUT shown as "
-          "'BTCUSD-OTC,10:02 M1 PUT — BLACKOUT'")
+          "T-1); shown exactly as pasted, no direction, no marker")
 
 
 # ---- d) Whiteout, no direction ----
@@ -225,16 +234,17 @@ def test_whiteout_line_no_direction_kept():
                                      "WHITEOUT")
         assert ok, detail
         assert detail[1] == 1.0 and detail[2] == "WHITEOUT", detail
-        assert line["direction"] == "PUT", line  # derived
+        assert line["direction"] is None, line  # Fix 37
         body = format_filter_result(
             [line], {"total": 1, "kept": 1, "dropped": 0, "no_data": 0,
                      "details": [detail]}, 4, 70, "WHITEOUT")
-        assert "BTCUSD-OTC,11:02 M1 PUT — WHITEOUT" in body, body
+        assert "BTCUSD-OTC,11:02 M1\n" in body, body
+        assert "PUT" not in body, body
+        assert "— WHITEOUT" not in body, body
     finally:
         tmp.cleanup()
     print("PASS d) WHITEOUT no-direction line kept (4/4 same as "
-          "T-1); derived PUT shown as "
-          "'BTCUSD-OTC,11:02 M1 PUT — WHITEOUT'")
+          "T-1); shown exactly as pasted, no direction, no marker")
 
 
 # ---- e) dominance ----
@@ -242,10 +252,10 @@ def test_whiteout_line_no_direction_kept():
 def test_blackout_dropped_when_whiteout_dominates():
     """e) Mixed 5 days at 12:02: Blackout 2/5, Whiteout 3/5.
     Blackout at pct 30 (win 40% passes) is dropped because
-    WHITEOUT dominates; Whiteout at pct 30 is kept (win 60%,
-    derived CALL — same as the T-1 majority). Blackout at pct
-    70 is dropped by win% (40% < 70%). At 13:02 the 2-2 tie
-    drops a Blackout line as 'no dominant pattern (tie)'."""
+    WHITEOUT dominates; Whiteout at pct 30 is kept (win 60%).
+    Blackout at pct 70 is dropped by win% (40% < 70%). At 13:02
+    the 2-2 tie drops a Blackout line as 'no dominant pattern
+    (tie)'."""
     db, tmp = _tmp_db()
     _seed_mixed_bw_days(db)
     try:
@@ -261,7 +271,7 @@ def test_blackout_dropped_when_whiteout_dominates():
                                      "WHITEOUT")
         assert ok, detail
         assert detail[1] == 0.60, detail
-        assert line["direction"] == "CALL", line
+        assert line["direction"] is None, line  # Fix 37
         line = parse_line("BTCUSD-OTC,12:02 M1")
         ok, detail = filter_one_line(db, line, 5, 70, today,
                                      "BLACKOUT")
@@ -274,7 +284,7 @@ def test_blackout_dropped_when_whiteout_dominates():
     finally:
         tmp.cleanup()
     print("PASS e) dominance: Blackout dropped when Whiteout "
-          "dominates (2-3), Whiteout kept (3/5, derived CALL), "
+          "dominates (2-3), Whiteout kept (3/5), "
           "2-2 tie drops as 'no dominant pattern'")
 
 
@@ -376,8 +386,9 @@ def test_mode_picker_and_otc_rejects_no_direction():
 def test_blackout_end_to_end_handler():
     """h) Full Blackout flow through the handler: mode picker ->
     Blackout -> paste 'BTCUSD-OTC,10:02 M1' -> 4 days -> 70% ->
-    results show the derived direction + marker and the 1/1
-    summary, under a 'Backtest Lab Results — Blackout' header."""
+    results show the line exactly as pasted (Fix 37: no derived
+    direction, no marker, no "Backtest Lab Results" title) and
+    the 1/1 summary."""
     db, tmp = _tmp_db()
     _seed_bw_days(db)
     restore = _setup_candles(db)
@@ -395,8 +406,11 @@ def test_blackout_end_to_end_handler():
         assert ctx.user_data["flow"] == "backtest_pct", ctx.user_data
         upd = _send_text(ctx, "70")
         result = upd.message.working.texts[-1]
-        assert "Backtest Lab Results — Blackout" in result, result
-        assert "BTCUSD-OTC,10:02 M1 PUT — BLACKOUT" in result, result
+        # Fix 37: no title, no derived direction, no marker.
+        assert "Backtest Lab Results" not in result, result
+        assert "BTCUSD-OTC,10:02 M1 PUT" not in result, result
+        assert "— BLACKOUT" not in result, result
+        assert "BTCUSD-OTC,10:02 M1" in result, result
         assert "Filtered: 1/1 kept" in result, result
         assert "(Blackout, 4 days, win >= 70%)" in result, result
     finally:
@@ -404,7 +418,7 @@ def test_blackout_end_to_end_handler():
         restore_users()
         restore()
     print("PASS h) Blackout end to end: paste -> 4 days -> 70% -> "
-          "'BTCUSD-OTC,10:02 M1 PUT — BLACKOUT', 1/1 kept")
+          "'BTCUSD-OTC,10:02 M1' as pasted, 1/1 kept, no title")
 
 
 # ---- i) trend check ----
@@ -439,7 +453,7 @@ def test_bw_trend_check_uses_today_t1():
         ok, detail = filter_one_line(db, line, 4, 70, today,
                                      "BLACKOUT")
         assert ok, detail
-        assert line["direction"] == "PUT", line
+        assert line["direction"] is None, line  # Fix 37
     finally:
         tmp.cleanup()
     db, tmp = _tmp_db()
@@ -452,7 +466,7 @@ def test_bw_trend_check_uses_today_t1():
         ok, detail = filter_one_line(db, line, 4, 70, today,
                                      "BLACKOUT")
         assert ok, detail
-        assert line["direction"] == "PUT", line  # T-1 majority
+        assert line["direction"] is None, line  # Fix 37
     finally:
         tmp.cleanup()
     print("PASS i) BW trend check: rising + T-1 CALL drops "

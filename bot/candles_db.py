@@ -21,6 +21,8 @@ from __future__ import annotations
 import calendar
 import logging
 import sqlite3
+import threading
+import time
 from datetime import date as _date, datetime, timedelta, timezone
 
 from . import config
@@ -130,6 +132,20 @@ def _dhaka_str_from_utc_iso(iso_str):
 # 18:00-23:59 is the next Dhaka date) reuses a tiny per-date cache
 # so the common case never builds a date object.
 _NEXT_DHAKA_DATE = {}
+
+
+# Fix 45 (load test, 2026-11-30): get_assets() cache. The asset
+# list is essentially static (new assets appear only when the
+# collector backfills one), but get_assets() runs a full-index
+# DISTINCT scan (~0.1 s on 1.4M rows) and is called on EVERY
+# analysis-picker render and EVERY FS generation — 257 calls /
+# 25 s in a 15-user run. Cache per database (keyed by URL/path)
+# for 60 s; a brand-new asset shows up within a minute. The lock
+# makes it safe across the FS worker threads (each opens its own
+# CandleDB) and the event loop.
+_ASSETS_CACHE = {}
+_ASSETS_CACHE_TTL = 60.0
+_ASSETS_CACHE_LOCK = threading.Lock()
 
 
 def _next_date_str(y, mo, d):
@@ -310,7 +326,16 @@ class CandleDB:
             sql = ("INSERT OR IGNORE INTO candles (asset, ts, open, high, low, close) "
                    "VALUES (?, ?, ?, ?, ?, ?)")
         cur = self._executemany(sql, data)
-        return cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else len(data)
+        n = (cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0
+             else len(data))
+        # Fix 45 (follow-up): a new asset only appears when new rows
+        # land — invalidate this DB's get_assets() cache entry then,
+        # so a backfilled asset shows up at once instead of after
+        # the 60 s TTL (a test inserts BTCUSD_otc into an empty DB
+        # and expects it immediately).
+        if n > 0:
+            self._invalidate_assets_cache()
+        return n
 
     def get_candles(self, asset, date_str):
         """Candles for one asset on one FULL Dhaka date (00:00-23:59).
@@ -482,12 +507,65 @@ class CandleDB:
                               "rep": rep, "rep_voting": rep_voting}
         return out
 
+    def get_recent_candles(self, asset, n, date_str=None):
+        """Last `n` candles for one asset, ascending by time, or [].
+
+        Fix 46 (load test, 2026-11-30): callers that only need the
+        most recent candles (AI signal's last 60, the chart's last
+        30) were loading the asset's FULL day (1440 rows) via
+        get_candles() and slicing [-n:] — 1695 such loads in a
+        15-user run, ~2.7M row conversions. This fetches at most
+        `n` rows (indexed ORDER BY ts DESC LIMIT n). With date_str
+        it is the last n of that Dhaka date — exactly the rows
+        get_candles(date)[-n:] returns; without it, the last n
+        overall."""
+        asset = normalize_asset_name(asset)
+        if date_str is not None:
+            start, end = dhaka_date_range_utc(date_str)
+            cur = self._execute(
+                "SELECT ts, open, high, low, close FROM candles "
+                "WHERE asset = ? AND ts >= ? AND ts < ? "
+                "ORDER BY ts DESC LIMIT ?",
+                (asset, utc_iso(start), utc_iso(end), n))
+        else:
+            cur = self._execute(
+                "SELECT ts, open, high, low, close FROM candles "
+                "WHERE asset = ? ORDER BY ts DESC LIMIT ?",
+                (asset, n))
+        rows = cur.fetchall()
+        rows.reverse()
+        return [_candle_from_row(ts, o, h, low, c)
+                for ts, o, h, low, c in rows]
+
     def get_candle(self, asset, date_str, hhmm):
-        """One candle for asset + Dhaka date + HH:MM, or None."""
-        for c in self.get_candles(asset, date_str):
-            if c["datetime"][11:16] == hhmm:
-                return c
-        return None
+        """One candle for asset + Dhaka date + HH:MM, or None.
+
+        Fix 42 (load test, 2026-11-30): the old implementation
+        loaded the asset's FULL day (1440 candles) via
+        get_candles() and scanned it for one minute — O(1440) per
+        lookup. _win_rate_and_pattern calls it twice per date per
+        line (T and T-1), so one 5-line backtest fetched ~57,600
+        rows on the event loop; under 50 concurrent users the loop
+        froze for 131 s and AI/FS calls timed out. This queries
+        the single minute directly (indexed (asset, ts) range, at
+        most one row) — O(1) per lookup, the same candle back.
+        The 60-second window (not exact ts equality) is deliberate:
+        it matches the minute even if a candle was stored a few
+        seconds off the boundary."""
+        asset = normalize_asset_name(asset)
+        d = datetime.strptime(date_str, "%Y-%m-%d").date()
+        hh, mm = int(hhmm[:2]), int(hhmm[3:5])
+        start = datetime(d.year, d.month, d.day, hh, mm,
+                         tzinfo=DHAKA).astimezone(UTC)
+        end = start + timedelta(minutes=1)
+        cur = self._execute(
+            "SELECT ts, open, high, low, close FROM candles "
+            "WHERE asset = ? AND ts >= ? AND ts < ?",
+            (asset, utc_iso(start), utc_iso(end)))
+        row = cur.fetchone()
+        if row is None:
+            return None
+        return _candle_from_row(*row)
 
     def get_candles_range(self, asset, start_utc, end_utc):
         """Candles for one asset in a UTC [start, end) range.
@@ -572,9 +650,28 @@ class CandleDB:
             "ORDER BY payout_1m DESC NULLS LAST, asset")
         return [(row[0], row[1], bool(row[2]), row[3]) for row in cur.fetchall()]
 
+    def _invalidate_assets_cache(self):
+        """Drop this DB's get_assets() cache entry (Fix 45). Called
+        when new candles land, so a new asset appears at once."""
+        key = (self.database_url, str(self.sqlite_path))
+        with _ASSETS_CACHE_LOCK:
+            _ASSETS_CACHE.pop(key, None)
+
     def get_assets(self):
+        """Assets with candles, sorted. Fix 45: cached per database
+        for 60 s (see _ASSETS_CACHE) — the DISTINCT scan is ~0.1 s
+        and this is called on every picker render and FS run."""
+        key = (self.database_url, str(self.sqlite_path))
+        now = time.monotonic()
+        with _ASSETS_CACHE_LOCK:
+            entry = _ASSETS_CACHE.get(key)
+            if entry is not None and now - entry[0] < _ASSETS_CACHE_TTL:
+                return list(entry[1])
         cur = self._execute("SELECT DISTINCT asset FROM candles ORDER BY asset")
-        return [row[0] for row in cur.fetchall()]
+        assets = [row[0] for row in cur.fetchall()]
+        with _ASSETS_CACHE_LOCK:
+            _ASSETS_CACHE[key] = (now, assets)
+        return list(assets)
 
     def get_dates(self, asset=None):
         """Dhaka dates (full day) that have candles, sorted.
@@ -599,6 +696,43 @@ class CandleDB:
         sql += " ORDER BY 1"
         cur = self._execute(sql, params)
         return [str(row[0]) for row in cur.fetchall()]
+
+    def recent_completed_dates(self, n_days, today=None):
+        """The most recent `n_days` COMPLETED Dhaka dates with any
+        candles, oldest first.
+
+        Fix 43 (load test, 2026-11-30): the multi-asset FS path
+        called get_dates() (no asset) on EVERY generation — a
+        full-table DISTINCT scan (~0.94 s on 1.4M rows) just to
+        learn the last few dates. This probes backwards from
+        yesterday with has_date() (indexed LIMIT 1, ~1 ms each)
+        instead. Same result as
+        `[d for d in get_dates() if d < today][-n_days:]` when
+        completed days exist; when none do (only today has data
+        yet) it falls back to today, matching the old
+        `or all_dates` fallback. `today` is a 'YYYY-MM-DD' Dhaka
+        date (defaults to today)."""
+        from datetime import date as _date
+        if today is None:
+            today = datetime.now(DHAKA).strftime("%Y-%m-%d")
+        today_d = _date.fromisoformat(today)
+        out = []
+        d = today_d - timedelta(days=1)
+        # The DB holds ~10 days; 40 days of lookback covers gap
+        # days and a slow backfill without an unbounded loop.
+        for _ in range(40):
+            if len(out) >= n_days:
+                break
+            ds = d.isoformat()
+            if self.has_date(ds):
+                out.append(ds)
+            d -= timedelta(days=1)
+        if not out:
+            if self.has_date(today):
+                return [today]
+            return []
+        out.reverse()
+        return out
 
     def has_date(self, date_str):
         """True when ANY candle exists on one FULL Dhaka date.

@@ -463,7 +463,10 @@ def ai_next_signal(db, asset, now=None, min_agree=4, history_days=5,
         _tz = _tzmod(_td(hours=6))
     now = now or _dt.now(_tz)
     today = now.strftime("%Y-%m-%d")
-    recent = [normalize_candle(c) for c in db.get_candles(asset, today)][-60:]
+    # Fix 46: last 60 of today via get_recent_candles() (at most 60
+    # rows) instead of get_candles(today) (the full 1440) + [-60:].
+    recent = [normalize_candle(c)
+              for c in db.get_recent_candles(asset, 60, today)]
     checks = {"trend": None, "rsi": None, "last3": None, "history": None}
     if len(recent) < 21:
         return None, checks, len(recent)
@@ -492,14 +495,16 @@ def ai_next_signal(db, asset, now=None, min_agree=4, history_days=5,
     next_min = (now.replace(second=0, microsecond=0) + _td(minutes=1))
     hhmm = next_min.strftime("%H:%M")
     dates, _ = available_signal_dates(db, asset, history_days, now=now)
+    # Fix 48 (load test, 2026-11-30): the old code loaded
+    # `history_days` FULL days via load_days_from_db() (7200 rows)
+    # and scanned each day for the one candle at hhmm. get_candle()
+    # (Fix 42, O(1) indexed lookup) returns that same candle
+    # directly — identical directions, ~1440x fewer rows.
     dirs = []
-    for day in load_days_from_db(db, asset, dates):
-        for c in day:
-            # Raw DB rows carry "datetime" as a Dhaka string
-            # "YYYY-MM-DD HH:MM:SS" — slice the HH:MM out of it.
-            if str(c.get("datetime", ""))[11:16] == hhmm:
-                dirs.append(candle_direction(c))
-                break
+    for date in dates:
+        c = db.get_candle(asset, date, hhmm)
+        if c is not None:
+            dirs.append(candle_direction(c))
     direction, win_rate, calls, puts = majority_vote(dirs)
     if direction and (calls + puts) >= 3 and win_rate >= min_history_wr:
         checks["history"] = direction
@@ -534,6 +539,16 @@ def generate_prev_minute_signals(days_data, asset, start="00:00",
     SIGNAL generators, 2026-11-27); the strength cascade and the
     win-rate filter are the same as generate_futures_signals().
     Returns list of signal dicts sorted by hhmm.
+
+    Fix 41 (the owner, 2026-11-30): the dict "win_rate" is the
+    TRUE win% — how often the T candle itself went in the signal
+    direction over the selected days (the same definition
+    _filter_win_rate judges by) — NOT the T-1 vote consistency.
+    The T-1 consistency is kept in "t1_win_rate". When there are
+    fewer than 2 days, or no day has a non-DOJI T candle, the
+    true win% is undefined and win_rate stays the T-1
+    consistency (1-day live data keeps win_rate 1.0). The
+    direction logic (from the T-1 majority) is unchanged.
     """
     n_days = len(days_data)
     mode = (mode or "BLACKOUT").upper()
@@ -570,9 +585,31 @@ def generate_prev_minute_signals(days_data, asset, start="00:00",
                 d = "PUT" if d == "CALL" else "CALL"
             votes.append(d)
             rep = c  # representative candle = last day's T-1 candle
-        direction, win_rate, calls, puts = majority_vote(votes)
+        direction, t1_win_rate, calls, puts = majority_vote(votes)
         if direction is None:
             continue  # tie or only DOJI/missing T-1
+        # Fix 41: true win% from the T candles themselves — how
+        # often T went in the signal direction over the selected
+        # days (non-DOJI T only), exactly as _filter_win_rate
+        # recomputes it. Undefined when there is no non-DOJI T
+        # candle (or < 2 days): win_rate stays the T-1
+        # consistency, so 1-day data and T-less fixtures keep the
+        # old behaviour.
+        win_rate = t1_win_rate
+        if n_days >= 2:
+            t_wins = t_votes = 0
+            for lookup in by_day:
+                c = lookup.get(hhmm)
+                if c is None:
+                    continue
+                d = candle_direction(c)
+                if d == "DOJI":
+                    continue
+                t_votes += 1
+                if d == direction:
+                    t_wins += 1
+            if t_votes > 0:
+                win_rate = t_wins / t_votes
         if n_days >= 2 and win_rate < min_win_rate:
             continue
         signals.append({
@@ -580,6 +617,7 @@ def generate_prev_minute_signals(days_data, asset, start="00:00",
             "hhmm": hhmm,
             "direction": direction,
             "win_rate": win_rate,
+            "t1_win_rate": t1_win_rate,
             "calls": calls,
             "puts": puts,
             "days": n_days,
@@ -935,7 +973,24 @@ def generate_prev_minute_signals_from_stats(stats, asset, start="00:00",
     minute's "rep_voting" candle (the newest non-DOJI day's T-1
     candle) — the same candle the raw engine uses as its
     representative. calls/puts in the returned dicts are the
-    FLIPPED vote counts, exactly as the raw engine reports them."""
+    FLIPPED vote counts, exactly as the raw engine reports them.
+
+    Fix 41 (the owner, 2026-11-30): the dict "win_rate" is the
+    TRUE win% — how often the T candle itself went in the signal
+    direction over the selected days (the same definition
+    _filter_win_rate judges by: T-minute calls if the direction
+    is CALL else T-minute puts, divided by all non-DOJI T
+    votes). Before Fix 41 it was the T-1 vote CONSISTENCY (how
+    consistently T-1 pointed one way), which ranks candidates
+    that then fail Fix 30 — cross_asset_filter picked high
+    T-1-consistency minutes whose T candle rarely followed, so
+    at max % + max days almost every BW hour ended empty. The
+    T-1 consistency is kept in "t1_win_rate". When there are
+    fewer than 2 days, or the T minute has no non-DOJI votes,
+    the true win% is undefined and win_rate stays the T-1
+    consistency (1-day live data keeps win_rate 1.0, and
+    fixtures without T candles keep the old behaviour). The
+    direction logic (from the T-1 majority) is unchanged."""
     mode = (mode or "BLACKOUT").upper()
     if mode not in ("BLACKOUT", "WHITEOUT"):
         raise ValueError(f"unknown prev-minute mode: {mode!r}")
@@ -957,11 +1012,21 @@ def generate_prev_minute_signals_from_stats(stats, asset, start="00:00",
         if total == 0:
             continue  # only DOJI/missing T-1 candles
         if calls > puts:
-            direction, win_rate = "CALL", calls / total
+            direction, t1_win_rate = "CALL", calls / total
         elif puts > calls:
-            direction, win_rate = "PUT", puts / total
+            direction, t1_win_rate = "PUT", puts / total
         else:
             continue  # tie
+        # Fix 41: true win% from the T minute's aggregated votes.
+        win_rate = t1_win_rate
+        if n_days >= 2:
+            tst = stats.get(hhmm)
+            if tst:
+                t_wins = (tst["calls"] if direction == "CALL"
+                          else tst["puts"])
+                t_votes = tst["calls"] + tst["puts"]
+                if t_votes > 0:
+                    win_rate = t_wins / t_votes
         if n_days >= 2 and win_rate < min_win_rate:
             continue
         rep = st.get("rep_voting")
@@ -972,6 +1037,7 @@ def generate_prev_minute_signals_from_stats(stats, asset, start="00:00",
             "hhmm": hhmm,
             "direction": direction,
             "win_rate": win_rate,
+            "t1_win_rate": t1_win_rate,
             "calls": calls,
             "puts": puts,
             "days": n_days,

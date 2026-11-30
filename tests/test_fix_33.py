@@ -244,9 +244,16 @@ def test_fix33_old_vs_new_identical():
             # The 09:01 BW signal (from the 09:00 T-1 votes) must
             # exist and carry the oldest day's strong rep candle
             # (strength 0.10/0.12 = 0.83, not a DOJI 0.0).
+            # Fix 41: the engine's win_rate is the TRUE win%, and
+            # this fixture's random 09:01 T candles may score
+            # below the 0.60 gate, so the rep check uses a
+            # permissive gate — the rep comes from T-1 (09:00)
+            # and is unaffected by the gate.
             if "BLACKOUT" in label or "WHITEOUT" in label:
+                rep_kw = dict(kw)
+                rep_kw["min_win_rate"] = 0.0
                 sigs = gen_new(stats, a, "00:00", "23:59",
-                               n_days=len(dates), **kw)
+                               n_days=len(dates), **rep_kw)
                 s901 = [s for s in sigs if s["hhmm"] == "09:01"]
                 assert len(s901) == 1, f"{label} {a}: no 09:01 signal"
                 assert s901[0]["strength"] > 0.8, (

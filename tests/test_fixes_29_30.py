@@ -303,32 +303,37 @@ def test_fix30_end_to_end_otc_multi():
 def test_fix30_end_to_end_blackout_whiteout():
     """BLACKOUT + WHITEOUT FS, single asset, typed 90%, 4 days.
     Both modes: the 4/4 T-win signal is kept, the 0/4 T-win
-    signal is dropped even though its dict win_rate is 1.0
-    (perfect T-1 votes) — the recomputed check is what drops it.
-    Lines print WITHOUT a direction, and the engine direction
-    (BLACKOUT = opposite T-1, WHITEOUT = same as T-1) is unchanged."""
+    signal is dropped. Fix 41: the engine's dict win_rate IS
+    the true win% now, so the 0/4 signal (win_rate 0.0) never
+    leaves the engine — the gate drops it, and the Fix 30
+    recomputation agrees. Lines print WITHOUT a direction, and
+    the engine direction (BLACKOUT = opposite T-1, WHITEOUT =
+    same as T-1) is unchanged."""
     db, tmp = _tmp_db()
     _seed_bw_days(db)
     restore = _setup(db)
     try:
         days_data = load_days_from_db(db, "BTCUSD_otc", DATES)
-        # Direction logic unchanged: BLACKOUT 10:02/10:12 are PUT
-        # (T-1 CALL 4/4, opposite), WHITEOUT 11:02/11:12 are PUT
-        # (T-1 PUT 4/4, same).
+        # Direction logic unchanged: BLACKOUT 10:02 is PUT
+        # (T-1 CALL 4/4, opposite), WHITEOUT 11:02 is PUT
+        # (T-1 PUT 4/4, same). Their dict win_rate is the TRUE
+        # win% (4/4 = 1.0). The 0/4 signals (10:12, 11:12)
+        # have true win% 0.0 and are dropped by the engine's
+        # gate, so they are not emitted at all.
         bw = generate_prev_minute_signals(
             days_data, "BTCUSD_otc", "10:00", "10:59",
             mode="BLACKOUT", min_win_rate=0.70)
         by_hhmm = {s["hhmm"]: s for s in bw}
         assert by_hhmm["10:02"]["direction"] == "PUT", by_hhmm
-        assert by_hhmm["10:12"]["direction"] == "PUT", by_hhmm
         assert by_hhmm["10:02"]["win_rate"] == 1.0, by_hhmm
-        assert by_hhmm["10:12"]["win_rate"] == 1.0, by_hhmm
+        assert "10:12" not in by_hhmm, by_hhmm
         wo = generate_prev_minute_signals(
             days_data, "BTCUSD_otc", "11:00", "11:59",
             mode="WHITEOUT", min_win_rate=0.70)
         by_hhmm = {s["hhmm"]: s for s in wo}
         assert by_hhmm["11:02"]["direction"] == "PUT", by_hhmm
-        assert by_hhmm["11:12"]["direction"] == "PUT", by_hhmm
+        assert by_hhmm["11:02"]["win_rate"] == 1.0, by_hhmm
+        assert "11:12" not in by_hhmm, by_hhmm
 
         ctx = Ctx({"fs_asset": "BTCUSD_otc", "fs_days": 4,
                    "fs_mode": "BLACKOUT FS", "fs_pct": 90})

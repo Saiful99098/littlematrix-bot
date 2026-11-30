@@ -201,7 +201,10 @@ def test_limits_consolidated():
         _drive(ctx, q, "backtest_days_2")
         upd = _send_text(ctx, "70")
         result = upd.message.working.texts[-1]
-        assert "Backtest Lab Results" in result, result
+        # Fix 37: no "Backtest Lab Results" title — the result
+        # starts directly with the kept lines.
+        assert "Backtest Lab Results" not in result, result
+        assert "BTCUSD-OTC,09:00 M1 CALL" in result, result
         today = handlers._today_date_str()
         assert database.get_usage(999, "backtest", today) == 1, (
             database.get_usage(999, "backtest", today))

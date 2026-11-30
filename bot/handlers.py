@@ -58,9 +58,11 @@ from .signal_engine import (
     generate_futures_signals_from_stats,
     generate_prev_minute_signals,
     generate_prev_minute_signals_from_stats,
+    hhmm_to_minutes,
     load_days_from_db,
     load_json_candles,
     majority_vote,
+    MIN_GAP_MINUTES,
     normalize_candle,
     rsi,
     trend_direction,
@@ -735,10 +737,15 @@ def _is_otc(asset):
     return asset.lower().endswith("_otc")
 
 
-def _filter_assets_by_mode(assets, mode):
+def _filter_assets_by_mode(assets, mode, bw_market=None):
     """OTC FS / BLACKOUT FS / WHITEOUT FS -> only _otc assets.
-    REAL MARKET FS -> only non-_otc assets."""
+    REAL MARKET FS -> only non-_otc assets.
+    Fix 39: for Blackout/Whiteout, bw_market="REAL" picks the
+    real-market assets instead (the user chose it on the
+    sub-picker); bw_market="OTC" or None keeps the OTC default."""
     if mode == "REAL":
+        return [a for a in assets if not _is_otc(a)]
+    if mode in ("BLACKOUT FS", "WHITEOUT FS") and bw_market == "REAL":
         return [a for a in assets if not _is_otc(a)]
     return [a for a in assets if _is_otc(a)]
 
@@ -772,8 +779,7 @@ def _asset_picker_keyboard(assets, page, mode, selected=None):
 
 def _asset_picker_text(assets, page, total_pages, mode, live, selected=None):
     if config.DATA_MODE == "db":
-        src = (f"{pe('diamond')} Database assets ({len(assets)} for {mode}) — "
-               "from the candle database, no Quotex login.")
+        src = f"{pe('diamond')} Database assets ({len(assets)} for {mode})"
     elif live:
         src = f"{pe('diamond')} Live open assets ({len(assets)} for {mode})"
     else:
@@ -1340,12 +1346,14 @@ def _default_analysis_asset():
 
 
 def _db_recent_candles(asset, n):
-    """Last `n` normalized candles of today for one asset, or []."""
+    """Last `n` normalized candles of today for one asset, or [].
+    Fix 46: get_recent_candles() fetches at most `n` rows instead
+    of the full day (1440) that get_candles() + [-n:] loaded."""
     try:
-        candles = _db().get_candles(asset, _today_date_str())
+        candles = _db().get_recent_candles(asset, n, _today_date_str())
     except Exception:
         return []
-    return [normalize_candle(c) for c in candles[-n:]]
+    return [normalize_candle(c) for c in candles]
 
 
 def _is_stale_menu_button(query, context, uid):
@@ -1435,6 +1443,73 @@ async def _rerender_fs_picker(query, context, warn=False):
     if warn:
         text += f"\n\n{pe('warning')} Select at least 1 asset first."
     await query.edit_message_text(text, reply_markup=kb, parse_mode="HTML")
+
+
+async def _show_fs_asset_picker(query, context, mode):
+    """Show the futures asset picker for `mode` (db or live).
+
+    Fix 39: for Blackout/Whiteout the asset pool follows the
+    user's market choice (user_data["fs_bw_market"]: "OTC" or
+    "REAL"); every other mode is unchanged."""
+    bw_market = context.user_data.get("fs_bw_market")
+    # db mode: assets come from the candle database — no Quotex
+    # login here. If the backfill has not finished yet, the DB
+    # may be empty; the picker then shows a message instead.
+    if config.DATA_MODE == "db":
+        db_assets = _db().get_assets()
+        assets = _filter_assets_by_mode(db_assets, mode, bw_market)
+        if assets:
+            live = False
+            context.user_data["open_assets"] = db_assets
+            context.user_data["fs_assets"] = assets
+            context.user_data["fs_assets_page"] = 0
+            kb, page, total_pages = _asset_picker_keyboard(assets, 0, mode)
+            await query.edit_message_text(
+                _asset_picker_text(assets, page, total_pages, mode, live),
+                reply_markup=kb, parse_mode="HTML")
+            return
+        await query.edit_message_text(
+            f"{pe('hourglass')} The database is still collecting — no candles yet. {pe('diamond')}\n"
+            "The backfill collects the last 5 days first. "
+            "Please try again in a bit.",
+            reply_markup=back_keyboard(), parse_mode="HTML")
+        return
+    # Live mode: show EVERY open asset from Quotex (get_all_assets).
+    # No login / fetch failure: fall back to the 6 known assets.
+    assets = None
+    live = False
+    if config.DATA_MODE == "live" and config.has_quotex_login():
+        try:
+            await query.edit_message_text(
+                f"{pe('hourglass')} Connecting to Quotex... {pe('diamond')}",
+                parse_mode="HTML")
+            await asyncio.sleep(0.4)
+            open_assets = await quotex_client.get_open_assets()
+        except quotex_client.QuotexRateLimited as exc:
+            await query.edit_message_text(f"{pe('warning')} {html.escape(str(exc))}",
+                                          reply_markup=back_keyboard(), parse_mode="HTML")
+            return
+        except Exception:
+            open_assets = None
+        if open_assets:
+            context.user_data["open_assets"] = open_assets
+            assets = _filter_assets_by_mode(open_assets, mode, bw_market)
+            if assets:
+                live = True
+    if not assets:
+        assets = _filter_assets_by_mode(config.SAMPLE_ASSETS, mode,
+                                        bw_market)
+        if not assets:
+            # No real-market assets; show the 6 known assets
+            # instead of an empty picker.
+            assets = list(config.SAMPLE_ASSETS)
+        context.user_data["open_assets"] = list(config.SAMPLE_ASSETS)
+    context.user_data["fs_assets"] = assets
+    context.user_data["fs_assets_page"] = 0
+    kb, page, total_pages = _asset_picker_keyboard(assets, 0, mode)
+    await query.edit_message_text(
+        _asset_picker_text(assets, page, total_pages, mode, live),
+        reply_markup=kb, parse_mode="HTML")
 
 
 async def _show_futures_days_question(query, context):
@@ -1785,63 +1860,29 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["flow"] = "futures_asset"
         context.user_data["fs_selected"] = set()
         mode = context.user_data["fs_mode"]
-        # db mode: assets come from the candle database — no Quotex
-        # login here. If the backfill has not finished yet, the DB
-        # may be empty; the picker then shows a message instead.
-        if config.DATA_MODE == "db":
-            db_assets = _db().get_assets()
-            assets = _filter_assets_by_mode(db_assets, mode)
-            if assets:
-                live = False
-                context.user_data["open_assets"] = db_assets
-                context.user_data["fs_assets"] = assets
-                context.user_data["fs_assets_page"] = 0
-                kb, page, total_pages = _asset_picker_keyboard(assets, 0, mode)
-                await query.edit_message_text(
-                    _asset_picker_text(assets, page, total_pages, mode, live),
-                    reply_markup=kb, parse_mode="HTML")
-                return
+        # Fix 39: Blackout/Whiteout ask which market first — OTC
+        # or Real Market — before the asset picker.
+        if mode in ("BLACKOUT FS", "WHITEOUT FS"):
+            kb = [[_btn("OTC Market", "fs_bw_market_OTC", icon="mode_otc"),
+                   _btn("Real Market", "fs_bw_market_REAL", icon="mode_real")],
+                  [_btn("Back", "menu_futures", icon="back")]]
             await query.edit_message_text(
-                f"{pe('hourglass')} The database is still collecting — no candles yet. {pe('diamond')}\n"
-                "The backfill collects the last 5 days first. "
-                "Please try again in a bit.",
-                reply_markup=back_keyboard(), parse_mode="HTML")
+                f"{pe('diamond')}{pe('lightning')} {_fs_mode_title(mode)} {pe('fire')}\n"
+                "Which market's signals do you want?",
+                reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
             return
-        # Live mode: show EVERY open asset from Quotex (get_all_assets).
-        # No login / fetch failure: fall back to the 6 known assets.
-        assets = None
-        live = False
-        if config.DATA_MODE == "live" and config.has_quotex_login():
-            try:
-                await query.edit_message_text(
-                    f"{pe('hourglass')} Connecting to Quotex... {pe('diamond')}",
-                    parse_mode="HTML")
-                await asyncio.sleep(0.4)
-                open_assets = await quotex_client.get_open_assets()
-            except quotex_client.QuotexRateLimited as exc:
-                await query.edit_message_text(f"{pe('warning')} {html.escape(str(exc))}",
-                                              reply_markup=back_keyboard(), parse_mode="HTML")
-                return
-            except Exception:
-                open_assets = None
-            if open_assets:
-                context.user_data["open_assets"] = open_assets
-                assets = _filter_assets_by_mode(open_assets, mode)
-                if assets:
-                    live = True
-        if not assets:
-            assets = _filter_assets_by_mode(config.SAMPLE_ASSETS, mode)
-            if not assets:
-                # No real-market assets; show the 6 known assets
-                # instead of an empty picker.
-                assets = list(config.SAMPLE_ASSETS)
-            context.user_data["open_assets"] = list(config.SAMPLE_ASSETS)
-        context.user_data["fs_assets"] = assets
-        context.user_data["fs_assets_page"] = 0
-        kb, page, total_pages = _asset_picker_keyboard(assets, 0, mode)
-        await query.edit_message_text(
-            _asset_picker_text(assets, page, total_pages, mode, live),
-            reply_markup=kb, parse_mode="HTML")
+        await _show_fs_asset_picker(query, context, mode)
+        return
+
+    if data.startswith("fs_bw_market_"):
+        # Fix 39: the BW market choice, then the asset picker.
+        choice = data[len("fs_bw_market_"):]
+        if choice not in ("OTC", "REAL"):
+            choice = "OTC"
+        context.user_data["fs_bw_market"] = choice
+        context.user_data["flow"] = "futures_asset"
+        mode = context.user_data.get("fs_mode", "OTC FS")
+        await _show_fs_asset_picker(query, context, mode)
         return
 
     if data.startswith("fs_assets_page_"):
@@ -2572,18 +2613,26 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
 
-def _fs_mode_title(mode):
-    """Display title for a futures mode."""
-    return {"OTC FS": "OTC FS", "BLACKOUT FS": "BLACKOUT FS",
-            "WHITEOUT FS": "WHITEOUT FS",
-            "REAL": "REAL MARKET FS"}.get(mode, mode)
+def _fs_mode_title(mode, bw_market=None):
+    """Display title for a futures mode. Fix 39: a Real Market
+    Blackout/Whiteout says so (e.g. "BLACKOUT FS — REAL MARKET")."""
+    title = {"OTC FS": "OTC FS", "BLACKOUT FS": "BLACKOUT FS",
+             "WHITEOUT FS": "WHITEOUT FS",
+             "REAL": "REAL MARKET FS"}.get(mode, mode)
+    if mode in ("BLACKOUT FS", "WHITEOUT FS") and bw_market == "REAL":
+        title += " — REAL MARKET"
+    return title
 
 
-def _fs_pairs_label(mode):
-    return "Real Market Pairs" if mode == "REAL" else "OTC Pairs"
+def _fs_pairs_label(mode, bw_market=None):
+    if mode == "REAL":
+        return "Real Market Pairs"
+    if mode in ("BLACKOUT FS", "WHITEOUT FS") and bw_market == "REAL":
+        return "Real Market Pairs"
+    return "OTC Pairs"
 
 
-def _futures_template_head(mode, date_dot, pct):
+def _futures_template_head(mode, date_dot, pct, bw_market=None):
     """The owner's FUTURE SIGNALS template header (2026-11-27) —
     premium emojis, no extra lines, a blank line between the header
     lines (the owner, 2026-11-27: the packed header looked cramped).
@@ -2599,11 +2648,11 @@ def _futures_template_head(mode, date_dot, pct):
     rule): 🇧🇩 (no premium flag), 🤪 (no zany face), ➕ (no plus sign).
     Signal lines stay packed under the header (the owner, 2026-11-27)
     — see _join_futures_text."""
-    return (f"{pe('diamond')}{pe('lightning')}• FUTURE SIGNALS — {_fs_mode_title(mode)} {pe('fire')}\n\n"
+    return (f"{pe('diamond')}{pe('lightning')}• FUTURE SIGNALS — {_fs_mode_title(mode, bw_market)} {pe('fire')}\n\n"
             f"{DIVIDER}\n\n"
             f"{pe('sparkle')}{date_dot}{pe('star')}\n\n"
             f"{pe('hourglass')}TIMEZONE: UTC/GMT +6:00 [DHAKA, BANGLADESH]\n\n"
-            f"{pe('warning')}Filtered {_fs_pairs_label(mode)} — Avoid Below 80% &amp; Doji Candles\n\n"
+            f"{pe('warning')}Filtered {_fs_pairs_label(mode, bw_market)} — Avoid Below 80% &amp; Doji Candles\n\n"
             f"{pe('red')} MTG 1 STEP\n\n"
             f"{pe('next')}1 MINUTES:\n\n"
             f" {pe('fire')} BLUE FISH PRIME {pe('fire')}")
@@ -2692,7 +2741,8 @@ async def _send_futures_chunks(editor, chat_id, context, texts, first_markup):
 
 
 def _filter_win_rate(signals, min_wr, days_data_by_asset=None,
-                     is_bw=False, stats_by_asset=None):
+                     is_bw=False, stats_by_asset=None,
+                     return_dropped=False):
     """Fix 30 — Backtest Lab (filter) win% check on FS candidate signals.
 
     Keeps only signals whose win rate over the SELECTED days is >=
@@ -2708,17 +2758,19 @@ def _filter_win_rate(signals, min_wr, days_data_by_asset=None,
     used directly. No filter_one_line call per signal: that does
     per-candle DB queries and would undo Fix 28's speed work.
 
-    Blackout / Whiteout: the T-1 engine's dict win_rate does NOT
-    mean the same thing — it is the consistency of the T-1 votes
-    (how many days the T-1 candle pointed the same way), not how
-    often the T candle itself went in the signal direction. So
-    for BW modes the win% is recomputed here from the preloaded
-    days data (the same definition as filters._win_rate_and_pattern:
-    days with a non-DOJI T candle whose direction matches the
-    signal direction, divided by the voting days). A signal with
-    no voting T day is dropped (no evidence, like the Filter's
-    "no data"). The BW direction logic itself (against / with the
-    T-1 trend) is untouched — this filter is added on top of it.
+    Blackout / Whiteout: since Fix 41 the T-1 engine's dict
+    win_rate IS the true win% (how often the T candle went in
+    the signal direction, for n_days >= 2 with T votes) — so the
+    recomputation here agrees with it. It is still recomputed
+    (not trusted blindly) because hand-built / legacy dicts and
+    1-day dicts still carry the T-1 vote consistency, and this
+    is the authoritative definition (the same as
+    filters._win_rate_and_pattern: days with a non-DOJI T candle
+    whose direction matches the signal direction, divided by the
+    voting days). A signal with no voting T day is dropped (no
+    evidence, like the Filter's "no data"). The BW direction
+    logic itself (against / with the T-1 trend) is untouched —
+    this filter is added on top of it.
     When no days data is given (live/sample branch, 1-day data),
     the dict win_rate is used (1.0 there, so mostly a no-op).
 
@@ -2727,23 +2779,48 @@ def _filter_win_rate(signals, min_wr, days_data_by_asset=None,
     recomputation is exactly equivalent: wins = calls if the
     signal direction is CALL else puts, votes = calls + puts —
     the same per-day T-candle direction count the old code did,
-    read off the aggregated counts instead of the raw candles."""
+    read off the aggregated counts instead of the raw candles.
+
+    Fix 38: `return_dropped=True` returns a third element — the
+    dropped signals, each annotated with `_true_wr` (the win%
+    this filter actually judged them by: the recomputed BW win%
+    for BW modes, the dict win_rate otherwise). The db-mode BW
+    path uses it for the minimum-per-hour top-up
+    (_top_up_bw_hours); all other callers keep the 2-tuple."""
     if not is_bw or (not days_data_by_asset and stats_by_asset is None):
         kept = [s for s in signals if s.get("win_rate", 0.0) >= min_wr]
-        return kept, len(signals) - len(kept)
+        if not return_dropped:
+            return kept, len(signals) - len(kept)
+        dropped = []
+        for s in signals:
+            if s.get("win_rate", 0.0) < min_wr:
+                s["_true_wr"] = s.get("win_rate", 0.0)
+                dropped.append(s)
+        return kept, len(dropped), dropped
     if stats_by_asset is not None:
         # Fix 33: win% from the aggregated T-minute (calls, puts).
         kept = []
+        dropped = []
         for s in signals:
             st = stats_by_asset.get(s["asset"], {}).get(s["hhmm"])
             if not st:
+                s["_true_wr"] = 0.0
+                dropped.append(s)
                 continue
             wins = (st["calls"] if s["direction"] == "CALL"
                     else st["puts"])
             votes = st["calls"] + st["puts"]
+            if votes:
+                s["_true_wr"] = wins / votes
+            else:
+                s["_true_wr"] = 0.0
             if votes and wins / votes >= min_wr:
                 kept.append(s)
-        return kept, len(signals) - len(kept)
+            else:
+                dropped.append(s)
+        if not return_dropped:
+            return kept, len(dropped)
+        return kept, len(dropped), dropped
     # BW: per-asset, per-day lookup of the T candle's direction.
     lookups = {}
     for asset, days_data in days_data_by_asset.items():
@@ -2757,6 +2834,7 @@ def _filter_win_rate(signals, min_wr, days_data_by_asset=None,
             per_day.append(lookup)
         lookups[asset] = per_day
     kept = []
+    dropped = []
     for s in signals:
         wins = votes = 0
         for lookup in lookups.get(s["asset"], []):
@@ -2766,9 +2844,95 @@ def _filter_win_rate(signals, min_wr, days_data_by_asset=None,
             votes += 1
             if d == s["direction"]:
                 wins += 1
+        s["_true_wr"] = (wins / votes) if votes else 0.0
         if votes and wins / votes >= min_wr:
             kept.append(s)
-    return kept, len(signals) - len(kept)
+        else:
+            dropped.append(s)
+    if not return_dropped:
+        return kept, len(dropped)
+    return kept, len(dropped), dropped
+
+
+def _top_up_bw_hours(kept, dropped, floor_wr, min_per_hour=3,
+                     max_per_hour=6, max_total=12):
+    """Fix 38 — minimum-per-hour guarantee for Blackout/Whiteout FS.
+
+    Fix 30 drops the Fix 24 sparse-hour fills (below the typed %),
+    so at max % + max days a BW hour can end up with 0-1 signals
+    even though candidates exist just below the typed %. This tops
+    sparse hours back up from the DROPPED candidates (the signals
+    _filter_win_rate removed), best TRUE win% first, down to the
+    floor (max(typed% - 20, 60%) — the same floor as the Fix 24
+    sparse fill). The top-up signals are REAL signals (they passed
+    the engine, just below the typed %); no marker is added to
+    them in the output. The 7-min gap, the per-hour cap and the
+    per-2h cap are all re-checked — a candidate that would break
+    one is skipped (the next-best in that hour is tried instead).
+    An hour is topped up to min_per_hour or until no candidate
+    above the floor remains in it. OTC / Real Market never call
+    this (Fix 30 drop, no re-fill, unchanged). Returns the
+    combined list sorted by (hhmm, asset), like cross_asset_filter."""
+    if not dropped or min_per_hour <= 0:
+        return list(kept)
+    kept_minutes = [hhmm_to_minutes(s["hhmm"]) for s in kept]
+    per_hour = {}
+    per_2h = {}
+    for s in kept:
+        mins = hhmm_to_minutes(s["hhmm"])
+        hour = s["hhmm"][:2]
+        per_hour[hour] = per_hour.get(hour, 0) + 1
+        seg = mins // 120
+        per_2h[seg] = per_2h.get(seg, 0) + 1
+    # Candidates above the floor, best true win% first (then
+    # strength, then time — the same ranking as the round-robin).
+    pool = [s for s in dropped if s.get("_true_wr", 0.0) >= floor_wr]
+    pool.sort(key=lambda s: (-s.get("_true_wr", 0.0),
+                             -s.get("strength", 0.0),
+                             s["hhmm"], s["asset"]))
+    by_hour = {}
+    for s in pool:
+        by_hour.setdefault(s["hhmm"][:2], []).append(s)
+    added = []
+    for hour in sorted(by_hour):
+        while per_hour.get(hour, 0) < min_per_hour:
+            cand = None
+            for s in by_hour[hour]:
+                mins = hhmm_to_minutes(s["hhmm"])
+                if any(abs(mins - k) < MIN_GAP_MINUTES
+                       for k in kept_minutes):
+                    continue
+                if per_hour.get(hour, 0) >= max_per_hour:
+                    break
+                if per_2h.get(mins // 120, 0) >= max_total:
+                    continue
+                cand = s
+                break
+            if cand is None:
+                break
+            by_hour[hour].remove(cand)
+            added.append(cand)
+            mins = hhmm_to_minutes(cand["hhmm"])
+            kept_minutes.append(mins)
+            per_hour[hour] = per_hour.get(hour, 0) + 1
+            seg = mins // 120
+            per_2h[seg] = per_2h.get(seg, 0) + 1
+    out = list(kept) + added
+    out.sort(key=lambda s: (s["hhmm"], s["asset"]))
+    return out
+
+
+# Fix 44 (load test, 2026-11-30): cap concurrent FS generations.
+# One generation is CPU-heavy (SQL aggregation over ~1.4M rows +
+# ~135k aggregated rows materialised into Python dicts) and the
+# worker threads share the process's ~1.5 CPUs with the event
+# loop; with no cap, 50 concurrent users starved the loop for
+# 66-131 s (buttons unanswered, AI/FS calls timing out at 120 s).
+# Two at a time leaves CPU for the loop and for light functions;
+# further FS requests queue (slower FS, responsive bot). The cap
+# is on the db-mode compute only (the heavy path); live/sample
+# mode is untouched.
+_FS_SEMAPHORE = asyncio.Semaphore(2)
 
 
 def _compute_futures_text_db_in_thread(user_data, start, end,
@@ -2808,9 +2972,13 @@ async def _compute_futures_text_db(context, start, end):
     snapshot = {k: (list(v) if isinstance(v, list) else v)
                 for k, v in context.user_data.items()}
     base = _db()
-    return await asyncio.to_thread(
-        _compute_futures_text_db_in_thread, snapshot, start, end,
-        base.database_url, base.sqlite_path)
+    # Fix 44: backpressure — at most 2 generations at once (see
+    # _FS_SEMAPHORE). The wait queues here, on the loop, so the
+    # loop stays free to answer other users while FS waits.
+    async with _FS_SEMAPHORE:
+        return await asyncio.to_thread(
+            _compute_futures_text_db_in_thread, snapshot, start, end,
+            base.database_url, base.sqlite_path)
 
 
 def _compute_futures_text_db_sync(user_data, start, end, db):
@@ -2852,6 +3020,9 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
     is_bw = mode in ("BLACKOUT FS", "WHITEOUT FS")
     bw_mode = {"BLACKOUT FS": "BLACKOUT",
                "WHITEOUT FS": "WHITEOUT"}.get(mode)
+    # Fix 39: the BW market choice ("OTC" or "REAL"); None means
+    # the OTC default (the pre-Fix-39 behaviour).
+    bw_market = user_data.get("fs_bw_market")
 
     # Fix 24 (the owner, 2026-11-29): the multi-asset path
     # generates down to a floor (typed% - 20, at least 60%) so the
@@ -2884,10 +3055,12 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
     # fill down to the floor).
     if isinstance(asset, list) or asset == "ALL":
         if asset == "ALL":
-            db_assets = _filter_assets_by_mode(db.get_assets(), mode)
+            db_assets = _filter_assets_by_mode(db.get_assets(), mode,
+                                               bw_market)
         else:
             # Only the picked assets, in the user's pick order.
-            all_mode = _filter_assets_by_mode(db.get_assets(), mode)
+            all_mode = _filter_assets_by_mode(db.get_assets(), mode,
+                                              bw_market)
             order = {a: i for i, a in enumerate(asset)}
             db_assets = [a for a in all_mode if a in order]
             db_assets.sort(key=lambda a: order.get(a, 999))
@@ -2895,9 +3068,14 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
             return (f"{pe('cross')} No candles for the selected assets in the database yet.\n"
                     "The backfill collects the last 5 days first. "
                     "Please try again in a bit.")
-        all_dates = db.get_dates()
-        completed = [d for d in all_dates if d < today] or all_dates
-        dates = completed[-days:]
+        # Fix 43 (load test, 2026-11-30): the old code called
+        # db.get_dates() (no asset) here — a full-table DISTINCT
+        # scan (~0.94 s on 1.4M rows) on EVERY FS generation.
+        # recent_completed_dates() probes backwards with has_date()
+        # (indexed LIMIT 1) for the same last-N completed dates.
+        dates = db.recent_completed_dates(days, today)
+        if not dates:
+            dates = [today]
         # Fix 33: ONE SQL aggregation for every asset+date (no raw
         # candles cross into Python at all) instead of Fix 28's
         # one batched raw-candle load.
@@ -2921,16 +3099,27 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
         # Sparse-hour fills below the typed % are dropped here.
         # Fix 33: the BW recomputation reads the aggregated
         # T-minute (calls, puts) instead of the raw days data.
-        kept, _removed = _filter_win_rate(
-            kept, min_wr, None, is_bw,
-            stats_by_asset=all_stats if is_bw else None)
+        # Fix 38: BW only — top sparse hours back up from the
+        # dropped candidates (best true win% first, down to the
+        # floor), so every hour gets at least 2-3 signals while
+        # candidates exist. OTC / Real Market keep the Fix 30
+        # drop with no re-fill.
+        if is_bw:
+            kept, _removed, _dropped = _filter_win_rate(
+                kept, min_wr, None, is_bw, stats_by_asset=all_stats,
+                return_dropped=True)
+            kept = _top_up_bw_hours(kept, _dropped, floor_wr,
+                                    min_per_hour=3)
+        else:
+            kept, _removed = _filter_win_rate(
+                kept, min_wr, None, is_bw, stats_by_asset=None)
         if not kept:
             return (f"{pe('cross')} No signals found after the filter.\n"
                     "Try another window, or wait for the next collection run.")
         lines = [f"<code>{ln}</code>" for ln in
                  format_signals_list(kept, show_direction=not is_bw)]
         return _join_futures_text(
-            _futures_template_head(mode, date_dot, pct), lines,
+            _futures_template_head(mode, date_dot, pct, bw_market), lines,
             _rules_footer(mode))
 
     dates, _available = available_signal_dates(db, asset, days)
@@ -2965,7 +3154,7 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
                 pass
         return f"{pe('cross')} No signals found after the filter." + diag_text
     return _join_futures_text(
-        _futures_template_head(mode, date_dot, pct), lines,
+        _futures_template_head(mode, date_dot, pct, bw_market), lines,
         _rules_footer(mode))
 
 
@@ -2995,6 +3184,8 @@ async def _compute_futures_text(context, start, end):
     is_bw = mode in ("BLACKOUT FS", "WHITEOUT FS")
     bw_mode = {"BLACKOUT FS": "BLACKOUT",
                "WHITEOUT FS": "WHITEOUT"}.get(mode)
+    # Fix 39: the BW market choice ("OTC" or "REAL").
+    bw_market = context.user_data.get("fs_bw_market")
     # db mode: everything comes from the candle database (no login).
     if config.DATA_MODE == "db":
         return await _compute_futures_text_db(context, start, end)
@@ -3068,7 +3259,7 @@ async def _compute_futures_text(context, start, end):
             lines = [f"<code>{ln}</code>" for ln in
                      format_signals_list(kept, show_direction=not is_bw)]
             return _join_futures_text(
-                _futures_template_head(mode, date_dot, pct), lines,
+                _futures_template_head(mode, date_dot, pct, bw_market), lines,
                 _rules_footer(mode))
     candles, source = await get_candles_for(asset, eff_date)
     if candles is None:
@@ -3102,7 +3293,7 @@ async def _compute_futures_text(context, start, end):
                 pass
         return f"{pe('cross')} No signals found after the filter." + diag_text
     return _join_futures_text(
-        _futures_template_head(mode, date_dot, pct), lines,
+        _futures_template_head(mode, date_dot, pct, bw_market), lines,
         _rules_footer(mode))
 
 
@@ -3284,8 +3475,14 @@ def _live_price(asset, today_only=False):
     except Exception:
         pass
     if today_only:
+        # Fix 47 (load test, 2026-11-30): the old code loaded the
+        # asset's FULL day (1440 rows) via get_candles() just for
+        # the last candle's close — and the OTC Board calls this
+        # for all 92 assets per render (1380 calls / 14 s in a
+        # 15-user run). get_recent_candles(1) fetches one row.
         try:
-            candles = _db().get_candles(asset, _today_date_str())
+            candles = _db().get_recent_candles(
+                asset, 1, _today_date_str())
             if candles:
                 last = normalize_candle(candles[-1])
                 if last.get("close") is not None:
@@ -4169,13 +4366,29 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # carry no direction (it comes from T-1).
         mode = context.user_data.get("backtest_mode", "OTC")
         lines = []
+        # Fix 37: the leading non-signal lines are the pasted
+        # list's header (the FS header, date included) — kept
+        # verbatim and shown at the top of the result, so the
+        # output looks like the list the user pasted. Only the
+        # lines BEFORE the first parsable signal line count;
+        # non-signal lines after the signals are ignored.
+        header_lines = []
+        seen_signal = False
         for x in text.splitlines():
             p = parse_line(x)
             if not p:
+                if not seen_signal:
+                    header_lines.append(x)
                 continue
+            seen_signal = True
             if mode in ("OTC", "REAL") and not p.get("direction"):
                 continue
             lines.append(p)
+        while header_lines and not header_lines[-1].strip():
+            header_lines.pop()
+        while header_lines and not header_lines[0].strip():
+            header_lines.pop(0)
+        header = "\n".join(header_lines)
         if not lines:
             example = ("BTCUSD-OTC,09:02 M1 CALL"
                        if mode in ("OTC", "REAL")
@@ -4186,6 +4399,7 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"{example}.", parse_mode="HTML")
             return
         context.user_data["backtest_lines"] = lines
+        context.user_data["backtest_header"] = header
         context.user_data["flow"] = "backtest_days"
         kb = [[_btn("1 Day", "backtest_days_1", icon="days"),
                _btn("2 Days", "backtest_days_2", icon="days"),
@@ -4242,8 +4456,8 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for i, line in enumerate(lines):
             # Fix 34: the mode rides along — a Blackout/Whiteout
             # line without a direction is checked by its T-1
-            # logic; a kept one carries its derived direction on
-            # the line dict, so the result shows it.
+            # logic. Fix 37: the kept line is shown exactly as
+            # pasted (no derived direction, no marker).
             ok, detail = filter_one_line(_db(), line, days, pct, today,
                                          mode)
             if ok:
@@ -4264,9 +4478,19 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                  "dropped": len(lines) - len(kept), "no_data": no_data,
                  "details": details}
         body = format_filter_result(kept, stats, days, pct, mode)
-        parts = split_message(
-            f"{pe('chart')}{pe('diamond')} Backtest Lab Results — {_backtest_mode_label(mode)}:\n{DIVIDER}\n\n"
-            f"<code>{body}</code>")
+        # Fix 37: no "Backtest Lab Results" title — the pasted
+        # header (if any) sits at the top verbatim, then the kept
+        # lines in exactly their pasted format, then the summary.
+        # With no header the result starts directly with the
+        # signal lines. The header is HTML-escaped (it is pasted
+        # plain text, outside the code block, like the FS header).
+        header = context.user_data.get("backtest_header", "")
+        if header:
+            full = (f"{html.escape(header)}\n\n"
+                    f"<code>{body}</code>")
+        else:
+            full = f"<code>{body}</code>"
+        parts = split_message(full)
         await working.edit_text(parts[0], reply_markup=back_keyboard(),
                                 parse_mode="HTML")
         for part in parts[1:]:

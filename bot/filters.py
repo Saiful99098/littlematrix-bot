@@ -27,8 +27,15 @@ lines carry a CALL/PUT direction (unchanged logic). Blackout /
 Whiteout lines carry NO direction — the direction is derived from
 the T-1 candle (Blackout = opposite T-1, Whiteout = same as T-1)
 and the win% is how often T went that way over the selected days.
-A Blackout/Whiteout line WITH a direction is still accepted and
-checked with the fixed-direction logic (be lenient).
+Fix 37 (the owner, 2026-11-30) — the result shows each kept line
+exactly as it was pasted: a Blackout/Whiteout line without a
+direction shows NO direction and NO mode marker
+("BTCUSD-OTC,10:02 M1"), a line pasted WITH a direction keeps it.
+The derived direction is used only inside the filter (trend
+check) and is no longer written back onto the line. The leading
+non-signal lines of the paste (the FS header, date included) are
+kept as the result's header, so the output looks like the list
+the user pasted.
 """
 from __future__ import annotations
 
@@ -204,9 +211,10 @@ def filter_one_line_bw(db, line, days, pct, today, mode):
     T-1 is missing or DOJI the trend check is skipped, not
     failed. A line with no usable days is dropped as "no data".
 
-    On a keep, the derived direction is written back into
-    line["direction"] (today's T-1 when available, else the T-1
-    majority across the selected days), so the result shows it.
+    Fix 37: the derived direction is used ONLY for the trend
+    check — it is NOT written back onto the line. The result
+    shows the line exactly as pasted (no direction, no marker),
+    so line["direction"] stays None for a direction-less line.
     """
     mode = (mode or "BLACKOUT").upper()
     if mode not in ("BLACKOUT", "WHITEOUT"):
@@ -254,7 +262,8 @@ def filter_one_line_bw(db, line, days, pct, today, mode):
             derived = "PUT" if t1_majority == "CALL" else "CALL"
         else:
             derived = t1_majority
-    line["direction"] = derived
+    # Fix 37: the derived direction is NOT written back onto the
+    # line — the result shows the line exactly as pasted.
     return True, (line, win_rate, mode, True, "")
 
 
@@ -306,8 +315,9 @@ def filter_signals_by_db(db, lines, days, pct, today=None, mode="OTC"):
     "no_data", "details": [(line, win_rate, pattern, kept, reason)]}.
     mode (Fix 34) is passed through to filter_one_line: lines
     without a direction are only meaningful in BLACKOUT/WHITEOUT
-    mode. A kept Blackout/Whiteout line carries its derived
-    direction in line["direction"]."""
+    mode. Fix 37: a kept line keeps its pasted format — a
+    Blackout/Whiteout line without a direction keeps
+    direction None (the derived direction is not written back)."""
     today = today or _today_str()
     kept = []
     details = []
@@ -338,18 +348,19 @@ def progress_bar(pct):
 def format_filter_result(kept, stats, days, pct, mode="OTC"):
     """The kept lines in exactly the input's format, plus a summary.
     The kept lines are returned as plain text (the caller wraps them
-    in a monospace code block, as the input list is shown). In
-    BLACKOUT/WHITEOUT mode (Fix 34) each kept line shows its derived
-    direction plus a small mode marker, e.g.
-    "BTCUSD-OTC,10:02 M1 PUT — BLACKOUT", and the summary names
-    the mode."""
+    in a monospace code block, as the input list is shown). Fix 37:
+    a kept line is shown exactly as it was pasted — a line without
+    a direction shows none and no mode marker
+    ("BTCUSD-OTC,10:02 M1"), a line pasted WITH a direction keeps
+    it ("BTCUSD-OTC,09:02 M1 CALL"). The summary still names the
+    mode for Blackout/Whiteout, so the mode is not lost."""
     mode = (mode or "OTC").upper()
     if kept:
         lines = []
         for s in kept:
-            ln = f"{s['asset']},{s['hhmm']} M1 {s['direction']}"
-            if mode in ("BLACKOUT", "WHITEOUT"):
-                ln += f" — {mode}"
+            ln = f"{s['asset']},{s['hhmm']} M1"
+            if s.get("direction"):
+                ln += f" {s['direction']}"
             lines.append(ln)
         body = "\n".join(lines)
     else:
