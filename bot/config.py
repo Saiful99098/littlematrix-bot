@@ -151,6 +151,22 @@ COLLECTOR_ENABLED = os.getenv("COLLECTOR_ENABLED", "False").lower() == "true"
 # dates (collector._backfill_seconds_back), so a re-run does not
 # re-fetch the 30 days; env BACKFILL_DAYS still overrides.
 BACKFILL_DAYS = int(os.getenv("BACKFILL_DAYS", "30"))
+# Fix 57 (2026-12-01): pause, in seconds, between backfill batches.
+# The 30-day backfill runs as a background task, but its heavy
+# batches (a full-span asset is up to ~43k candles to fetch and
+# store) starved the event loop — /start and buttons froze for
+# minutes and the live stream went silent, even after Render was
+# upgraded to $25 Standard (1 CPU did NOT fix it, so it is not a
+# CPU problem). The pause gives the webhook handler and the live
+# stream a chance to run between batches; the store itself is also
+# chunked (see collector._store_rows_throttled). Tune without a
+# code change. Cost: ~0.5s x ~29 batches ~= 15s extra on a
+# multi-hour backfill — accepted, old-day data taking longer is
+# not a problem, freezing the bot is. Default 0.5 (not 1.0):
+# a 30-day backfill must still finish inside the existing loop
+# tests' real-time drive budget.
+BACKFILL_BATCH_PAUSE_SECONDS = float(
+    os.getenv("BACKFILL_BATCH_PAUSE_SECONDS", "0.5") or 0.5)
 # Collection window each day, Asia/Dhaka (UTC+6): 00:00-11:59.
 # Only candles inside this window are stored (720 per asset per day).
 COLLECTION_START = os.getenv("COLLECTION_START", "00:00")

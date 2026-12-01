@@ -702,6 +702,94 @@ async def fill_gaps(db, session, date_str=None, assets=None, now=None,
     return assets_filled, gaps_filled, total
 
 
+# ---------------------------------------------------------------------------
+# Fix 57 — throttle the backfill so the bot never freezes (2026-12-01)
+#
+# Symptom: /start and every button delayed for minutes, the live
+# stream collecting very late, sometimes working, sometimes off
+# (15:00-15:12 and after 15:55 on 2026-12-01; a manual Render
+# Restart fixed it). Render was upgraded to $25 Standard (1 CPU,
+# 2 GB RAM) and the SAME delay persisted — so it is NOT a CPU
+# problem. Cause: the 30-day backfill runs as a background task,
+# but each batch does heavy SYNCHRONOUS work on the event loop —
+# a full-span asset is up to ~43k candles to convert and upsert
+# in one _store_rows() call, plus ~31 count queries per asset for
+# the completeness checks — with only a 1s sleep at the end of the
+# fetch between batches. A webhook /start arriving mid-batch
+# waited for the whole batch (minutes on a slow asset).
+#
+# Throttle (two parts, both inside run_backfill only):
+# 1. _store_rows_throttled(): the store is split into chunks of
+#    _BACKFILL_STORE_CHUNK_ROWS raw candles, yielding to the event
+#    loop between chunks — so no single synchronous insert ever
+#    holds the loop for its whole span. Chunking is data-identical:
+#    rows_from_raw() converts each candle independently and
+#    _store_rows() filters per row, so storing in chunks inserts
+#    exactly the same rows.
+#    The yield between chunks MUST be a real sleep
+#    (_BACKFILL_CHUNK_YIELD_SECONDS, 0.02s), NOT asyncio.sleep(0):
+#    a bare yield re-queues the yielding task via call_soon, so it
+#    runs again AHEAD of timer-waiting tasks (a /start handler
+#    doing sleep(0.01) hops) — the handler starved until the
+#    batch-end pause (proven by a repro: sleep(0) never let the
+#    handler run mid-store, sleep(0.05) let it finish right after
+#    the first chunk). A 0.02s sleep forces the loop to process
+#    timers, so the handler gets ~2 hops per chunk gap (its hops
+#    are 0.01s) — and with 8+ chunk gaps per asset that is plenty.
+#    0.02 (not 0.05): a 30-day backfill must still finish inside
+#    the existing loop tests' real-time drive budget.
+# 2. _backfill_yield(): a real pause (BACKFILL_BATCH_PAUSE_SECONDS,
+#    default 1s) after every batch that fetched/stored anything —
+#    the webhook handler and the live stream get a full window to
+#    run, not just a single tick. Skipped batches (already in DB)
+#    get no pause: they are fast and the next batch's fetch yields
+#    anyway.
+# Deliberately NOT used: asyncio.to_thread for the store (Fix 27's
+# pattern) — the shared CandleDB connection is not thread-safe
+# (sqlite3 check_same_thread, psycopg2 one-connection-per-thread),
+# and a second connection would race the live stream's writes.
+# Chunked yields achieve the same goal with no thread risk.
+# Data, accuracy, the 429 rule, the 403 retry, the Fix 54 weekend
+# skip, the Fix 55 background structure and the Fix 56 catch-up
+# mode are all untouched — catch-up calls run_backfill, so it is
+# throttled automatically too.
+# ---------------------------------------------------------------------------
+_BACKFILL_STORE_CHUNK_ROWS = 5000
+_BACKFILL_CHUNK_YIELD_SECONDS = 0.02
+
+
+async def _backfill_yield():
+    """Fix 57: pause after a backfill batch that did work.
+
+    A real sleep (not sleep(0)): the webhook handler and the live
+    stream need a full window to run, and a 1s pause costs ~30s on
+    a multi-hour backfill. A pause of 0 still yields once.
+    """
+    pause = config.BACKFILL_BATCH_PAUSE_SECONDS
+    if pause and pause > 0:
+        await asyncio.sleep(pause)
+    else:
+        await asyncio.sleep(0)
+
+
+async def _store_rows_throttled(db, asset, raw, ts_min):
+    """Fix 57: store one backfill asset's span in chunks, yielding
+    between chunks. Returns (rows_in_window, new_in_db) — exactly
+    what _store_rows() would return for the whole span, since the
+    conversion and the ts filter are per-row. Only used by
+    run_backfill (fill_gaps / incremental fetch small spans)."""
+    total_rows = 0
+    total_inserted = 0
+    for i in range(0, len(raw), _BACKFILL_STORE_CHUNK_ROWS):
+        chunk = raw[i:i + _BACKFILL_STORE_CHUNK_ROWS]
+        n_rows, inserted = _store_rows(db, asset, chunk, ts_min)
+        total_rows += n_rows
+        total_inserted += inserted
+        if i + _BACKFILL_STORE_CHUNK_ROWS < len(raw):
+            await asyncio.sleep(_BACKFILL_CHUNK_YIELD_SECONDS)
+    return total_rows, total_inserted
+
+
 async def run_backfill(db, session, days=None, now=None):
     """Collect the last `days` completed days + today 00:00-now.
 
@@ -756,11 +844,20 @@ async def run_backfill(db, session, days=None, now=None):
         for asset, raw in raw_by_asset.items():
             if not raw:
                 continue
-            n_rows, inserted = _store_rows(db, asset, raw, oldest_start)
+            # Fix 57: chunked store (yields between chunks) so one
+            # 30-day asset never blocks the event loop for its whole
+            # insert; a real yield between assets too.
+            n_rows, inserted = await _store_rows_throttled(
+                db, asset, raw, oldest_start)
             total += inserted
             done += 1
             logger.info("collector: backfill %s — %d candles in window, %d new in DB",
                         asset, n_rows, inserted)
+            await asyncio.sleep(_BACKFILL_CHUNK_YIELD_SECONDS)
+        # Fix 57: pause after every batch that did work, so the
+        # webhook handler and the live stream get a window to run
+        # before the next batch's synchronous checks and fetch.
+        await _backfill_yield()
 
     _safe_set_state(db, "last_backfill", utc_iso(now))
     _safe_set_state(db, "backfill_done", "true")

@@ -159,8 +159,17 @@ def test_fix53_loop_triggers_auto_backfill_after_midnight():
     real_now = collector.dhaka_now
     collector.dhaka_now = lambda: today
     try:
+        # Fix 57 (2026-12-01): yields=80 (4s of real time per sleep
+        # call, was the default 40 = 2s). The backfill only gets
+        # iteration 2's sleep to finish before _StopLoop, and the
+        # Fix 57 throttle legitimately adds ~0.9s to a 30-day
+        # backfill (0.5s inter-batch pause + 0.02s yields between
+        # 5000-row store chunks). The old 2s budget was calibrated
+        # to the pre-throttle backfill (~2.3s) and had <0.5s of
+        # headroom; 4s keeps the same assertion (the backfill
+        # triggers and completes) with room for the throttle.
         _run_loop(db, lambda: FakeSession(now=collector.dhaka_now()),
-                  _DriveSleep(advance_to=tomorrow))
+                  _DriveSleep(advance_to=tomorrow, yields=80))
     finally:
         collector.dhaka_now = real_now
     last_bf = db.get_state("last_backfill")
@@ -266,8 +275,11 @@ def test_fix53_auto_backfill_fills_only_missing_days():
     real_now = collector.dhaka_now
     collector.dhaka_now = lambda: today
     try:
+        # Fix 57 (2026-12-01): yields=80, same reason as 53b — the
+        # throttle adds ~0.7s to this 20-day backfill and the old
+        # 2s drive budget had no headroom for it.
         _run_loop(db, lambda: FakeSession(now=collector.dhaka_now()),
-                  _DriveSleep(advance_to=tomorrow))
+                  _DriveSleep(advance_to=tomorrow, yields=80))
     finally:
         collector.dhaka_now = real_now
     assert _dhaka_date_of(db.get_state("last_backfill")) == "2026-11-26"
