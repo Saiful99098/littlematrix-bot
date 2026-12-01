@@ -966,6 +966,427 @@ def _backfill_already_done_today(db, now=None):
 
 
 # ---------------------------------------------------------------------------
+# Fix 56 — 3-session catch-up mode (temporary, gap-triggered only)
+# ---------------------------------------------------------------------------
+# RISK (accepted by the owner, 2026-12-01): three concurrent Quotex
+# logins on one account can trip a 429/403 or an account lock.
+# Mitigations, in order:
+#   1. The three logins happen SEQUENTIALLY (one after another, with
+#      a short pause between them) — never a simultaneous burst.
+#   2. Catch-up runs ONLY when there are significant gaps (today's
+#      missing minutes across OTC assets reach
+#      CATCH_UP_MIN_MISSING_MINUTES) or when the owner starts it
+#      from the admin dashboard — never on every cycle.
+#   3. It is SHORT-LIVED: at most CATCH_UP_MAX_PASSES verify-and-
+#      fill passes, then all three sessions are closed and the bot
+#      is back to ONE session (normal mode: one session per run).
+#   4. A 403/429 on one session stops ONLY that session's work —
+#      the other two keep going, and the daily auto-backfill
+#      (Fix 53) remains the fallback for whatever is left.
+# The sessions are split BY COLLECTOR (the owner, 2026-12-01),
+# not by asset: session 1 = live stream only (it heals today's
+# gaps the stream missed while disconnected), session 2 = 30-day
+# backfill only, session 3 = 30-min incremental only. Each
+# collector uses only its own session, so one collector's work
+# never blocks another's. The live stream loop itself is NOT
+# changed: catch-up never subscribes to live streams (that would
+# double-subscribe) — its "live" session heals the stream's
+# missed minutes through the history channel, the same channel
+# the stream's own tail-fill uses.
+CATCH_UP_ROLES = ("live", "backfill", "incremental")
+
+_CATCH_UP_RUNNING = False
+
+
+def catch_up_running():
+    """True while a catch-up run is active (any caller)."""
+    return _CATCH_UP_RUNNING
+
+
+def catch_up_missing_minutes(db, now=None):
+    """Missing minutes today across OTC assets (trigger metric).
+
+    OTC assets trade 24h, so (minutes elapsed today) minus
+    (candles stored today) is a real gap count. Real-market assets
+    are excluded: they open later in the day, so a morning
+    "missing" count for them would be a false positive. Never
+    raises — a DB read failure reports 0 (no catch-up).
+    Returns (total_missing_minutes, assets_with_gaps).
+    """
+    now = now or dhaka_now()
+    today = now.strftime("%Y-%m-%d")
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    expected = int((now - start).total_seconds() // 60)
+    if expected <= 0:
+        return 0, 0
+    try:
+        assets = db.get_assets()
+    except Exception:
+        return 0, 0
+    total = 0
+    with_gaps = 0
+    for asset in assets:
+        if not is_otc_asset(asset):
+            continue
+        try:
+            stored = db.count_candles(asset, today)
+        except Exception:
+            continue
+        missing = expected - stored
+        if missing > 0:
+            total += missing
+            with_gaps += 1
+    return total, with_gaps
+
+
+def catch_up_needed(db, now=None, threshold=None):
+    """(needed, missing_minutes): True when today's OTC gaps
+    exceed the threshold (default CATCH_UP_MIN_MISSING_MINUTES)."""
+    if threshold is None:
+        threshold = config.CATCH_UP_MIN_MISSING_MINUTES
+    missing, _ = catch_up_missing_minutes(db, now)
+    return missing > threshold, missing
+
+
+def _catch_up_verify(db, now=None):
+    """Completeness check after a catch-up pass.
+
+    Today: find_gaps() per asset (real holes in the middle of the
+    day). Completed days in the backfill window: a day is
+    incomplete when count < 1440 (skipping Fix-54 weekend dates
+    for real-market assets, where nothing is expected). Returns
+    {"missing_minutes_today", "incomplete_days",
+    "assets_with_gaps", "complete"}.
+    """
+    now = now or dhaka_now()
+    today = now.strftime("%Y-%m-%d")
+    dates = backfill_dates(None, now)
+    missing_minutes = 0
+    incomplete_days = 0
+    with_gaps = set()
+    try:
+        assets = db.get_assets()
+    except Exception:
+        assets = []
+    for asset in assets:
+        for gs, ge in find_gaps(db, asset, today, now=now):
+            with_gaps.add(asset)
+            missing_minutes += int((ge - gs).total_seconds() // 60)
+    for d in dates:
+        for asset in assets:
+            if _skip_asset_on_date(asset, d):
+                continue
+            try:
+                n = db.count_candles(asset, d)
+            except Exception:
+                n = 0
+            if n < CANDLES_PER_DAY:
+                incomplete_days += 1
+                with_gaps.add(asset)
+    return {
+        "missing_minutes_today": missing_minutes,
+        "incomplete_days": incomplete_days,
+        "assets_with_gaps": sorted(with_gaps),
+        "complete": missing_minutes == 0 and incomplete_days == 0,
+    }
+
+
+def catch_up_hole_minutes(db, now=None):
+    """Real mid-day hole minutes today, via find_gaps().
+
+    Unlike the count-based metric above, this is 0 for a fresh DB
+    (no candles yet) and for an asset that simply has not started
+    trading — only genuine holes *after* an asset's first candle
+    count. It is the second stage of the loop's auto-trigger.
+    """
+    now = now or dhaka_now()
+    today = now.strftime("%Y-%m-%d")
+    try:
+        assets = db.get_assets()
+    except Exception:
+        return 0
+    total = 0
+    for asset in assets:
+        try:
+            for gap_start, gap_end in find_gaps(db, asset, today,
+                                                 now=now):
+                total += int((gap_end - gap_start).total_seconds()
+                             // 60)
+        except Exception:
+            continue
+    return total
+
+
+def catch_up_auto_trigger_ok(db, backfill_running, catch_up_running_flag,
+                             now=None):
+    """True when the loop may auto-start a catch-up this cycle.
+
+    Only when nothing else is running, the backfill already ran
+    today (so catch-up never fires while the backfill is still
+    working — that would be a fourth session), and today's gaps
+    exceed the threshold. The owner can always force it from the
+    admin dashboard regardless of this check.
+
+    Two-stage, so a fresh/empty DB never fires it: stage 1 is the
+    cheap count-based check (missing minutes today over the
+    threshold); stage 2 confirms with real mid-day holes via
+    find_gaps(). A gap that sits entirely *before* an asset's first
+    candle of the day (e.g. the stream was down from midnight) is
+    not a find_gaps() hole — that case is left to the daily
+    auto-backfill and the manual Catch-Up button, which use the
+    count-based check.
+    """
+    if backfill_running or catch_up_running_flag:
+        return False
+    if not _backfill_already_done_today(db, now):
+        return False
+    needed, _ = catch_up_needed(db, now)
+    if not needed:
+        return False
+    return (catch_up_hole_minutes(db, now)
+            > config.CATCH_UP_MIN_MISSING_MINUTES)
+
+
+async def _catch_up_job_with_429_retry(job, sleep, retry_wait, role):
+    """Run one catch-up job (a no-arg coroutine function) with the
+    per-session 429 rule: rest `retry_wait`, retry once, then stop.
+    A 403 or any other error stops that job at once (the session
+    is dead for this catch-up). Returns (status, result) where
+    status is "ok", "rate_limited" or "failed". Never raises."""
+    try:
+        return "ok", await job()
+    except quotex_client.QuotexRateLimited as exc:
+        logger.warning("collector: catch-up %s hit 429 (%s) — resting "
+                       "%d minutes, retrying once", role, exc,
+                       retry_wait // 60)
+        await sleep(retry_wait)
+        try:
+            return "ok", await job()
+        except quotex_client.QuotexRateLimited:
+            logger.warning("collector: catch-up %s hit 429 again — "
+                           "stopping this session's work", role)
+            return "rate_limited", None
+        except Exception as exc2:
+            logger.warning("collector: catch-up %s failed on retry: %s",
+                           role, exc2)
+            return "failed", exc2
+    except Exception as exc:
+        logger.warning("collector: catch-up %s failed: %s", role, exc)
+        return "failed", exc
+
+
+async def run_catch_up(db, session_factory=None, now=None, sleep=None,
+                       max_passes=None, threshold_minutes=None):
+    """3-session catch-up mode (Fix 56) — see the section header.
+
+    Only runs when today's OTC gaps exceed `threshold_minutes`
+    (default CATCH_UP_MIN_MISSING_MINUTES). Connects three
+    dedicated sessions SEQUENTIALLY (live / backfill /
+    incremental), runs the three collectors concurrently on
+    their own sessions, verifies completeness, repeats up to
+    `max_passes` times, then closes all three sessions and
+    returns to 1-session normal mode. Never raises. Returns a
+    result dict with started / needed / complete / passes /
+    candles_inserted / sessions_created / sessions_connected /
+    sessions_closed / mode ("normal") / session_failures.
+    """
+    global _CATCH_UP_RUNNING
+    session_factory = session_factory or SharedQuotexSession
+    sleep = sleep or asyncio.sleep
+    now = now or dhaka_now()
+    if max_passes is None:
+        max_passes = config.CATCH_UP_MAX_PASSES
+    retry_wait = config.COLLECTOR_429_RETRY_MINUTES * 60
+    threshold = (threshold_minutes if threshold_minutes is not None
+                 else config.CATCH_UP_MIN_MISSING_MINUTES)
+
+    if _CATCH_UP_RUNNING:
+        return {"started": False, "needed": True,
+                "missing_minutes_before": None,
+                "missing_minutes_after": None,
+                "complete": False, "passes": 0, "candles_inserted": 0,
+                "sessions_created": 0, "sessions_connected": 0,
+                "sessions_closed": 0, "mode": "normal",
+                "session_failures": {},
+                "reason": "already running"}
+    needed, missing_before = catch_up_needed(db, now, threshold)
+    if not needed:
+        logger.info("collector: catch-up not needed — %d missing minutes "
+                    "today (threshold %d)", missing_before, threshold)
+        return {"started": False, "needed": False,
+                "missing_minutes_before": missing_before,
+                "missing_minutes_after": missing_before,
+                "complete": True, "passes": 0, "candles_inserted": 0,
+                "sessions_created": 0, "sessions_connected": 0,
+                "sessions_closed": 0, "mode": "normal",
+                "session_failures": {},
+                "reason": "no significant gaps"}
+    _CATCH_UP_RUNNING = True
+    sessions = {}
+    failures = {}
+    created = 0
+    connected = 0
+    total_inserted = 0
+    passes = 0
+    verify = _catch_up_verify(db, now)
+    try:
+        logger.info("collector: catch-up starting — %d missing minutes "
+                    "today, 3 dedicated sessions (live / backfill / "
+                    "incremental), logins sequential",
+                    missing_before)
+        today = now.strftime("%Y-%m-%d")
+        # --- connect the three sessions SEQUENTIALLY ---
+        for i, role in enumerate(CATCH_UP_ROLES):
+            if i:
+                # Short pause between logins: no burst of logins.
+                await sleep(2)
+            session = session_factory()
+            created += 1
+            try:
+                await session.connect()
+            except quotex_client.QuotexRateLimited as exc:
+                logger.warning("collector: catch-up %s session hit 429 "
+                               "on login — skipping this collector", role)
+                failures[role] = f"429 on login: {exc}"
+                try:
+                    await session.close()
+                except Exception:
+                    pass
+                continue
+            except Exception as exc:
+                logger.warning("collector: catch-up %s session login "
+                               "failed: %s — skipping this collector",
+                               role, exc)
+                failures[role] = str(exc)
+                try:
+                    await session.close()
+                except Exception:
+                    pass
+                continue
+            session._catch_up_role = role  # tag for logs/tests
+            sessions[role] = session
+            connected += 1
+            logger.info("collector: catch-up session connected: %s "
+                        "(%d of 3)", role, len(sessions))
+        if not sessions:
+            logger.warning("collector: catch-up aborted — all 3 sessions "
+                           "failed to log in")
+            return {"started": True, "needed": True,
+                    "missing_minutes_before": missing_before,
+                    "missing_minutes_after": verify["missing_minutes_today"],
+                    "incomplete_days_after": verify["incomplete_days"],
+                    "assets_with_gaps_after": verify["assets_with_gaps"],
+                    "complete": False, "passes": 0,
+                    "candles_inserted": 0, "sessions_created": created,
+                    "sessions_connected": 0, "sessions_closed": 0,
+                    "mode": "normal", "session_failures": failures,
+                    "reason": "all sessions failed to log in"}
+        # --- passes: collect concurrently, verify, repeat ---
+        try:
+            live_assets = db.get_assets()
+        except Exception:
+            live_assets = []
+        if is_weekend_dhaka(today):
+            # Fix 54: real-market assets are closed Sat/Sun —
+            # nothing to heal for them, only OTC trades.
+            live_assets = [a for a in live_assets if is_otc_asset(a)]
+        for pass_no in range(1, max_passes + 1):
+            passes = pass_no
+            jobs = []
+            job_roles = []
+            if "backfill" in sessions:
+                sess = sessions["backfill"]
+                jobs.append(_catch_up_job_with_429_retry(
+                    lambda s=sess: run_backfill(db, s, now=now),
+                    sleep, retry_wait, "backfill"))
+                job_roles.append("backfill")
+            if "incremental" in sessions:
+                sess = sessions["incremental"]
+                jobs.append(_catch_up_job_with_429_retry(
+                    lambda s=sess: run_incremental(db, s, now=now),
+                    sleep, retry_wait, "incremental"))
+                job_roles.append("incremental")
+            if "live" in sessions:
+                sess = sessions["live"]
+                jobs.append(_catch_up_job_with_429_retry(
+                    lambda s=sess: fill_gaps(db, s, date_str=today,
+                                             assets=list(live_assets),
+                                             now=now),
+                    sleep, retry_wait, "live"))
+                job_roles.append("live")
+            if not jobs:
+                break
+            results = await asyncio.gather(*jobs, return_exceptions=True)
+            for role, res in zip(job_roles, results):
+                if isinstance(res, Exception):
+                    # _catch_up_job_with_429_retry never raises, but
+                    # gather with return_exceptions=True is a belt
+                    # and braces — treat it as a failed job.
+                    logger.warning("collector: catch-up %s crashed: %s",
+                                   role, res)
+                    status, value = "failed", res
+                else:
+                    status, value = res
+                if status == "ok" and isinstance(value, tuple) and value:
+                    total_inserted += value[-1]
+                else:
+                    # This session is dead for the rest of the
+                    # catch-up — close it so the next pass does not
+                    # reuse it; its work is left for the daily
+                    # auto-backfill (Fix 53).
+                    failures[role] = status
+                    try:
+                        await sessions[role].close()
+                    except Exception:
+                        pass
+                    del sessions[role]
+                    logger.warning("collector: catch-up %s session stopped "
+                                   "(%s) — its work is left for the daily "
+                                   "auto-backfill", role, status)
+            verify = _catch_up_verify(db, now)
+            logger.info("collector: catch-up pass %d done — %d missing "
+                        "minutes today, %d incomplete day(s) left",
+                        pass_no, verify["missing_minutes_today"],
+                        verify["incomplete_days"])
+            if verify["complete"]:
+                break
+        # --- revert to 1 session (normal mode) ---
+        closed = 0
+        for role, session in list(sessions.items()):
+            try:
+                await session.close()
+                closed += 1
+            except Exception:
+                pass
+        sessions.clear()
+        if not verify["complete"]:
+            # Leave the daily auto-backfill (Fix 53) a reason to
+            # retry: a partial catch-up must not mark the backfill
+            # "done" for today.
+            _safe_set_state(db, "backfill_done", "false")
+        logger.info("collector: catch-up done — %s, %d pass(es), %d new "
+                    "candles, back to 1 session (normal mode)",
+                    "complete, no gaps" if verify["complete"]
+                    else "gaps remain",
+                    passes, total_inserted)
+        return {"started": True, "needed": True,
+                "missing_minutes_before": missing_before,
+                "missing_minutes_after": verify["missing_minutes_today"],
+                "incomplete_days_after": verify["incomplete_days"],
+                "assets_with_gaps_after": verify["assets_with_gaps"],
+                "complete": verify["complete"], "passes": passes,
+                "candles_inserted": total_inserted,
+                "sessions_created": created,
+                "sessions_connected": connected,
+                "sessions_closed": closed, "mode": "normal",
+                "session_failures": failures,
+                "reason": ("complete" if verify["complete"]
+                           else "gaps remain after max passes")}
+    finally:
+        _CATCH_UP_RUNNING = False
+
+
+# ---------------------------------------------------------------------------
 # Background loop (started from main.py post_init)
 # ---------------------------------------------------------------------------
 async def collector_loop(db=None, session_factory=None, sleep=None, bot=None):
@@ -1123,6 +1544,9 @@ async def collector_loop(db=None, session_factory=None, sleep=None, bot=None):
     auto_bf_task = None
     auto_bf_failed_for = None
     auto_bf_skip_logged_for = None
+    # Fix 56: handle for the auto-started catch-up task (same
+    # pattern as auto_bf_task — at most one catch-up at a time).
+    catch_up_task = None
 
     # --- backfill first (skip if already done today) ---
     # The backfill also re-runs when the window version changed
@@ -1218,3 +1642,20 @@ async def collector_loop(db=None, session_factory=None, sleep=None, bot=None):
                 logger.info("collector: auto backfill starting — last "
                             "backfill was %s", last_bf)
                 auto_bf_task = asyncio.create_task(_auto_backfill_runner())
+        # --- catch-up check (Fix 56) ---
+        # Only when the backfill already ran today (so catch-up
+        # never fires while the backfill is still working — that
+        # would be a fourth session) and today's gaps exceed the
+        # threshold. The check itself is cheap (COUNT queries);
+        # the 3-session run only starts when it is really needed.
+        # The owner can always force it from the admin dashboard.
+        if catch_up_task is not None and catch_up_task.done():
+            catch_up_task = None
+        if (catch_up_task is None
+                and catch_up_auto_trigger_ok(
+                    db, auto_bf_task is not None, catch_up_running(),
+                    dhaka_now())):
+            logger.info("collector: catch-up needed — starting "
+                        "3-session catch-up in the background")
+            catch_up_task = asyncio.create_task(
+                run_catch_up(db, session_factory))

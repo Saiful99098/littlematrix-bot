@@ -339,6 +339,11 @@ _ADMIN_DASH_INTERVAL_SECONDS = 10  # patched to ~0.05 in tests
 # refused) so the bot never logs into Quotex twice for one job.
 _FILL_GAPS_TASK = {}
 
+# user_id -> {"task": asyncio.Task} for a running Catch-Up Mode job
+# (Fix 56): same pattern as _FILL_GAPS_TASK — one tap starts the
+# job in the background, a second tap while it runs is refused.
+_CATCH_UP_TASK = {}
+
 
 def _admin_dashboard_text(stats):
     now = datetime.now(candles_db.DHAKA).strftime("%H:%M:%S")
@@ -367,6 +372,7 @@ def _admin_dashboard_keyboard(stats):
         [_btn(f"Premium: {stats['premium']}", "admin_stat_noop", icon="premium"),
          _btn(f"Free: {stats['free']}", "admin_stat_noop", icon="status")],
         [_btn("Fill Gaps", "admin_fill_gaps", icon="refresh")],
+        [_btn("Catch-Up Mode", "admin_catch_up", icon="trend")],
         [_btn(f"Bot ON for Free Users: {'ON' if free_on else 'OFF'}",
               "admin_bot_free", icon="toggle_on" if free_on else "toggle_off")],
         [_btn(f"Bot ON for Premium Users: {'ON' if premium_on else 'OFF'}",
@@ -600,6 +606,90 @@ async def _gap_fill_job(bot, chat_id, db=None, session_factory=None,
         except Exception:
             pass
     return result if isinstance(result, tuple) else None
+
+
+async def _catch_up_job(bot, chat_id, db=None, session_factory=None,
+                        now=None):
+    """3-session catch-up mode (Fix 56), in the background.
+
+    The owner taps Catch-Up Mode on the admin dashboard when a lot
+    of data is missing. collector.run_catch_up() does the work:
+    three dedicated sessions (live / backfill / incremental),
+    logged in sequentially, collecting the missing data in
+    parallel, verifying completeness, then closing all three
+    sessions and returning to 1-session normal mode. Sends a
+    progress message, then edits it with the result, so the owner
+    gets the answer here without leaving Telegram. The result
+    message carries a Back button, like the gap-fill result.
+    Never raises.
+    """
+    db = db or _db()
+    session_factory = session_factory or collector.SharedQuotexSession
+    now = now or collector.dhaka_now()
+    msg = None
+    try:
+        msg = await bot.send_message(
+            chat_id=chat_id,
+            text=f"{pe('lightning')} Catch-Up Mode started — 3 sessions "
+                 "(live / backfill / incremental) collecting the missing "
+                 "data…",
+            parse_mode="HTML")
+    except Exception:
+        pass
+    try:
+        result = await collector.run_catch_up(
+            db, session_factory=session_factory, now=now)
+    except Exception as exc:  # noqa: BLE001 - never raise out of a job
+        logger.warning("admin catch-up: run crashed: %s", exc)
+        result = {"started": False, "complete": False,
+                  "reason": f"crashed: {exc}"}
+    if result.get("reason") == "already running":
+        text = (f"{pe('warning')} Catch-Up Mode is already running — "
+                "please wait for it to finish.")
+    elif not result.get("needed"):
+        text = (f"{pe('check')} Catch-Up Mode: no significant gaps — "
+                "nothing to collect.")
+    elif not result.get("started"):
+        text = (f"{pe('cross')} Catch-Up Mode failed to start: "
+                f"{result.get('reason', 'unknown')}.")
+    elif result.get("complete"):
+        text = (f"{pe('check')} Catch-Up Mode done: "
+                f"{result.get('passes', 0)} pass(es), "
+                f"{result.get('candles_inserted', 0)} new candles — "
+                "all data filled, back to 1 session (normal mode).")
+    else:
+        failures = result.get("session_failures") or {}
+        fail_note = (" Sessions failed: " + ", ".join(
+            f"{k} ({v})" for k, v in failures.items())
+            if failures else "")
+        text = (f"{pe('warning')} Catch-Up Mode finished with gaps "
+                f"remaining: {result.get('missing_minutes_after', 0)} "
+                "missing minute(s) today, "
+                f"{result.get('incomplete_days_after', 0)} incomplete "
+                f"day(s) — {result.get('candles_inserted', 0)} new "
+                f"candles collected.{fail_note} The daily auto-backfill "
+                "will retry what is left.")
+    if msg is not None:
+        try:
+            await bot.edit_message_text(chat_id=chat_id,
+                                        message_id=msg.message_id,
+                                        text=text, parse_mode="HTML",
+                                        reply_markup=back_keyboard())
+        except Exception:
+            try:
+                await bot.send_message(chat_id=chat_id, text=text,
+                                       parse_mode="HTML",
+                                       reply_markup=back_keyboard())
+            except Exception:
+                pass
+    else:
+        try:
+            await bot.send_message(chat_id=chat_id, text=text,
+                                   parse_mode="HTML",
+                                   reply_markup=back_keyboard())
+        except Exception:
+            pass
+    return result
 
 
 def back_keyboard():
@@ -1625,6 +1715,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # loop itself). This runs before the channel gate, so even a
     # gate-blocked tap stops the loop.
     if data not in ("menu_admin", "admin_stat_noop", "admin_fill_gaps",
+                    "admin_catch_up",
                     "admin_bot_free", "admin_bot_premium"):
         _cancel_admin_dash(user.id)
     # The Live Payouts and AI Signal refresh loops stop on ANY other
@@ -1825,6 +1916,32 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         _FILL_GAPS_TASK[user.id] = {"task": task}
         task.add_done_callback(
             lambda _t: _FILL_GAPS_TASK.pop(user.id, None))
+        return
+
+    if data == "admin_catch_up":
+        # 3-session catch-up mode (Fix 56). Same guards as Fill
+        # Gaps: owner-only (a crafted callback could still reach
+        # this), one run at a time. The collector itself also
+        # refuses a second concurrent run (its _CATCH_UP_RUNNING
+        # flag covers a catch-up auto-started by the loop).
+        if not _is_admin(user.id):
+            await query.edit_message_text(
+                "Only the owner can run Catch-Up Mode.",
+                reply_markup=back_keyboard(), parse_mode="HTML")
+            return
+        if (user.id in _CATCH_UP_TASK
+                or collector.catch_up_running()):
+            await context.bot.send_message(
+                chat_id=query.message.chat_id,
+                text=f"{pe('warning')} Catch-Up Mode is already running — "
+                     "please wait for it to finish.",
+                parse_mode="HTML")
+            return
+        task = asyncio.create_task(_catch_up_job(
+            context.bot, query.message.chat_id))
+        _CATCH_UP_TASK[user.id] = {"task": task}
+        task.add_done_callback(
+            lambda _t: _CATCH_UP_TASK.pop(user.id, None))
         return
 
     if data in ("admin_bot_free", "admin_bot_premium"):

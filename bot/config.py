@@ -176,6 +176,17 @@ COLLECTOR_FAILED_ASSET_RETRY_SECONDS = int(os.getenv(
 # A 429 has its own 10-minute retry; this covers every other failure.
 COLLECTOR_FAILED_RUN_RETRY_SECONDS = int(os.getenv(
     "COLLECTOR_FAILED_RUN_RETRY_SECONDS", "180") or 180)
+# Catch-up mode (Fix 56): when today's data has big gaps, use 3
+# dedicated Quotex sessions (live stream / backfill / incremental)
+# in parallel to collect the missing data fast, verify it, then
+# revert to 1 session. It only starts when today's missing minutes
+# (OTC assets, which trade 24h) reach this threshold — routine
+# live-stream flaps (a few minutes on a few assets) must not
+# trigger it. The owner can also force it from the admin dashboard.
+CATCH_UP_MIN_MISSING_MINUTES = int(os.getenv(
+    "CATCH_UP_MIN_MISSING_MINUTES", "120") or 120)
+# Max verify-and-fill passes per catch-up run (never loop forever).
+CATCH_UP_MAX_PASSES = int(os.getenv("CATCH_UP_MAX_PASSES", "3") or 3)
 # Live candle stream (hybrid): one persistent Quotex WebSocket that
 # writes each closed 1-minute candle for every open asset into the DB
 # as it arrives. The batch collector stays the backbone
