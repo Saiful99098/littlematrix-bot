@@ -16,13 +16,15 @@ loop starts at once, and after any successful backfill today's
 gaps are filled too (reusing fill_gaps()).
 
 Tests:
-a) loop runs the incremental while the startup backfill is still
-   blocked (non-blocking startup).
-b) at most one backfill runs at a time (guard).
-c) today gap-fill fills today's missing minutes after the backfill
-   completes (seeded gap at 00:20-00:27 and 03:37-03:42).
-d) 429 rule preserved: backfill hit 429 -> rest, retry once, then
-   stop until tomorrow (run_backfill called exactly twice).
+a) [Fix 58] loop runs the incremental with NO startup backfill
+   (the startup backfill is gone — the loop never calls
+   run_backfill).
+b) [Fix 58] loop starts NO backfill across cycles (no guard
+   needed anymore).
+c) [Fix 58] loop runs NO post-backfill today gap-fill — the
+   seeded gaps stay for the separate worker (Fix 58g).
+d) [Fix 58] 429 rule on the incremental (rest, retry once),
+   run_backfill never called (its 429 rule moved to the worker).
 e) incremental collector still fetches the recent window (no
    regression): last_collection updates, no backfill started.
 """
@@ -59,11 +61,10 @@ def _counting(fn):
 
 
 def test_fix55_loop_runs_incremental_while_backfill_blocked():
-    """a) Non-blocking startup: the startup backfill is launched
-    as a background task, so the loop runs the incremental on
-    schedule while the backfill is still blocked. (With the old
-    awaited startup backfill, the loop would never reach the
-    incremental while the backfill is blocked.)"""
+    """a) [Fix 58] No startup backfill anymore: the loop runs the
+    incremental on schedule and never calls run_backfill — even
+    with the backfill not done today (the old code launched one
+    as a background task here)."""
     db = _tmp_collector_db()
     now = datetime(2026, 12, 1, 10, 0, tzinfo=DHAKA)
     db.set_state("backfill_done", "false")
@@ -80,17 +81,16 @@ def test_fix55_loop_runs_incremental_while_backfill_blocked():
     finally:
         collector.run_backfill, collector.run_incremental = orig_bf, orig_inc
         collector.dhaka_now = real_now
-    assert len(bf_calls) == 1, bf_calls
+    assert len(bf_calls) == 0, bf_calls
     assert len(inc_calls) >= 1, inc_calls
-    print("PASS Fix 55a) loop runs the incremental while the startup "
-          f"backfill is blocked (run_backfill={len(bf_calls)}, "
+    print("PASS Fix 55a) [Fix 58] loop runs the incremental with NO "
+          f"startup backfill (run_backfill={len(bf_calls)}, "
           f"run_incremental={len(inc_calls)})")
 
 
 def test_fix55_loop_starts_only_one_startup_backfill():
-    """b) Guard: while the startup backfill is still running, the
-    loop's daily check must NOT start a second one — even across
-    several incremental cycles."""
+    """b) [Fix 58] No backfill guard needed anymore: across several
+    incremental cycles the loop starts NO backfill at all."""
     db = _tmp_collector_db()
     now = datetime(2026, 12, 1, 10, 0, tzinfo=DHAKA)
     db.set_state("backfill_done", "false")
@@ -107,10 +107,10 @@ def test_fix55_loop_starts_only_one_startup_backfill():
     finally:
         collector.run_backfill, collector.run_incremental = orig_bf, orig_inc
         collector.dhaka_now = real_now
-    assert len(bf_calls) == 1, bf_calls
+    assert len(bf_calls) == 0, bf_calls
     assert len(inc_calls) >= 2, inc_calls
-    print("PASS Fix 55b) loop starts only ONE startup backfill while "
-          f"one is running (run_backfill={len(bf_calls)}, "
+    print("PASS Fix 55b) [Fix 58] loop starts NO backfill across "
+          f"cycles (run_backfill={len(bf_calls)}, "
           f"run_incremental={len(inc_calls)})")
 
 
@@ -145,20 +145,16 @@ def _load_today_with_gaps(db, asset, date_str, gap_hhmms, seed_base=100):
 
 
 def test_fix55_today_gap_fill_after_backfill():
-    """c) Today gap-fill: after the (background) backfill succeeds,
-    today's missing minutes are filled too. The backfill's fetch
-    drops the gap minutes (simulating the live-stream disconnect
-    gaps), so only the post-backfill gap-fill can heal them."""
+    """c) [Fix 58] The loop NO LONGER runs a post-backfill today
+    gap-fill (there is no backfill anymore): the seeded gaps
+    (00:20-00:27, 03:37-03:42) stay missing after the loop runs —
+    only the separate worker (Fix 58g) heals them now. The
+    incremental still runs (recent window only)."""
     db = _tmp_collector_db()
     now = datetime(2026, 12, 1, 12, 0, tzinfo=DHAKA)  # Tuesday
     today_str = "2026-12-01"
     gap_hhmms = {f"00:{m:02d}" for m in range(20, 28)} | \
         {f"03:{m:02d}" for m in range(37, 43)}  # 00:20-00:27, 03:37-03:42
-    gap_indices = set()
-    for hhmm in gap_hhmms:
-        h, m = hhmm.split(":")
-        gap_indices.add(_minute_index(
-            datetime(2026, 12, 1, int(h), int(m), tzinfo=DHAKA)))
     assets = ("USDMXN_otc", "EURUSD_otc")
     recent = [(now - timedelta(days=i)).strftime("%Y-%m-%d")
               for i in range(1, 11)]  # 2026-11-30..21
@@ -173,41 +169,42 @@ def test_fix55_today_gap_fill_after_backfill():
     db.set_state("backfill_done", "false")
     db.set_state("last_backfill", utc_iso(now - timedelta(days=1)))
     fg_calls, fg_wrapped = _counting(collector.fill_gaps)
-    orig_fg = collector.fill_gaps
-    collector.fill_gaps = fg_wrapped
+    inc_calls, inc_wrapped = _counting(collector.run_incremental)
+    orig_fg, orig_inc = collector.fill_gaps, collector.run_incremental
+    collector.fill_gaps, collector.run_incremental = fg_wrapped, inc_wrapped
     real_now = collector.dhaka_now
     collector.dhaka_now = lambda: now
     try:
         _run_loop(
             db,
-            lambda: _GapDroppingSession(
-                gap_indices, now=collector.dhaka_now()),
-            _DriveSleep(advance_to=None, yields=60, stop_on=3))
+            lambda: FakeSession(now=collector.dhaka_now()),
+            _DriveSleep(advance_to=None, yields=10, stop_on=3))
     finally:
-        collector.fill_gaps = orig_fg
+        collector.fill_gaps, collector.run_incremental = orig_fg, orig_inc
         collector.dhaka_now = real_now
-    assert len(fg_calls) >= 1, fg_calls
+    assert len(fg_calls) == 0, fg_calls
+    assert len(inc_calls) >= 1, inc_calls
     for asset in assets:
-        assert db.count_candles(asset, today_str) == 721, \
+        # Gaps still missing (the incremental only covers the
+        # recent 40 minutes, not 00:20-00:27 / 03:37-03:42).
+        assert db.count_candles(asset, today_str) == 721 - 14, \
             (asset, db.count_candles(asset, today_str))
         times = {r["time"] for r in db.get_candles(asset, today_str)}
         for hhmm in gap_hhmms:
             h, m = hhmm.split(":")
             ts = int(datetime(2026, 12, 1, int(h), int(m),
                               tzinfo=DHAKA).timestamp())
-            assert ts in times, (asset, hhmm)
-        # Old days filled too (backfill still did its job).
-        assert db.count_candles(asset, "2026-11-15") == 1440, asset
-    print("PASS Fix 55c) today gap-fill fills today's missing minutes "
-          "after the backfill (00:20-00:27 + 03:37-03:42 present, "
-          f"fill_gaps called {len(fg_calls)}x, old days full)")
+            assert ts not in times, (asset, hhmm)
+    print("PASS Fix 55c) [Fix 58] loop runs NO post-backfill "
+          "gap-fill (fill_gaps called 0x, seeded gaps stay missing "
+          "for the separate worker)")
 
 
 def test_fix55_backfill_429_retries_once_then_stops():
-    """d) 429 rule preserved: the (background) backfill hits 429,
-    rests, retries once, hits 429 again, then stops until tomorrow
-    — run_backfill is called exactly twice and no third backfill
-    starts, while the incremental loop keeps running."""
+    """d) [Fix 58] 429 rule on the incremental, no backfill: the
+    loop's incremental hits 429, rests, retries once — and
+    run_backfill is never called (the backfill 429 rule moved to
+    the separate worker, Fix 58d)."""
     db = _tmp_collector_db()
     now = datetime(2026, 12, 1, 10, 0, tzinfo=DHAKA)
     db.set_state("backfill_done", "false")
@@ -225,10 +222,10 @@ def test_fix55_backfill_429_retries_once_then_stops():
     finally:
         collector.run_backfill, collector.run_incremental = orig_bf, orig_inc
         collector.dhaka_now = real_now
-    assert len(bf_calls) == 2, bf_calls
-    assert len(inc_calls) >= 1, inc_calls
-    print("PASS Fix 55d) backfill 429 -> rest, retry once, then stop "
-          f"until tomorrow (run_backfill={len(bf_calls)}, "
+    assert len(bf_calls) == 0, bf_calls
+    assert len(inc_calls) >= 2, inc_calls
+    print("PASS Fix 55d) [Fix 58] incremental 429 -> rest, retry "
+          f"once (run_backfill={len(bf_calls)}, "
           f"run_incremental={len(inc_calls)})")
 
 

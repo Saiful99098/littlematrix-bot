@@ -317,9 +317,10 @@ def test_fix57_ticks_flow_during_backfill():
 
 
 def test_fix57_backfill_429_retries_once_then_stops():
-    """d) 429 rule unchanged: the backfill hits 429, rests, retries
-    once, then stops until tomorrow — run_backfill called exactly
-    twice (mirrors Fix 55d)."""
+    """d) [Fix 58] 429 rule on the loop's incremental, no backfill:
+    the incremental hits 429, rests, retries once — run_backfill
+    is never called (the backfill 429 rule moved to the separate
+    worker, Fix 58d)."""
     db = _tmp_collector_db()
     now = datetime(2026, 12, 1, 10, 0, tzinfo=DHAKA)
     db.set_state("backfill_done", "false")
@@ -337,10 +338,10 @@ def test_fix57_backfill_429_retries_once_then_stops():
     finally:
         collector.run_backfill, collector.run_incremental = orig_bf, orig_inc
         collector.dhaka_now = real_now
-    assert len(bf_calls) == 2, bf_calls
-    assert len(inc_calls) >= 1, inc_calls
-    print("PASS Fix 57d) backfill 429 -> rest, retry once, then stop "
-          f"until tomorrow (run_backfill={len(bf_calls)}, "
+    assert len(bf_calls) == 0, bf_calls
+    assert len(inc_calls) >= 2, inc_calls
+    print("PASS Fix 57d) [Fix 58] incremental 429 -> rest, retry "
+          f"once (run_backfill={len(bf_calls)}, "
           f"run_incremental={len(inc_calls)})")
 
 
@@ -389,12 +390,12 @@ def test_fix57_backfill_data_unchanged():
 
 
 def test_fix57_guard_and_weekend_skip():
-    """f) No-regression: (1) the one-backfill-at-a-time guard still
-    holds (loop starts only ONE startup backfill while one is
-    running); (2) the Fix 54 weekend skip still applies
+    """f) No-regression: (1) the loop starts NO backfill at all
+    anymore (Fix 58 removed the startup backfill — there is no
+    guard left to test); (2) the Fix 54 weekend skip still applies
     end-to-end through the throttled run_backfill (a real-market
     asset complete except Sat/Sun is skipped, an OTC asset fills)."""
-    # (1) Guard (mirrors Fix 55b).
+    # (1) No backfill from the loop (mirrors Fix 55b, Fix 58).
     db = _tmp_collector_db()
     now = datetime(2026, 12, 1, 10, 0, tzinfo=DHAKA)
     db.set_state("backfill_done", "false")
@@ -411,7 +412,7 @@ def test_fix57_guard_and_weekend_skip():
     finally:
         collector.run_backfill, collector.run_incremental = orig_bf, orig_inc
         collector.dhaka_now = real_now
-    assert len(bf_calls) == 1, bf_calls
+    assert len(bf_calls) == 0, bf_calls
     assert len(inc_calls) >= 2, inc_calls
     # (2) Weekend skip through the throttled backfill (Saturday).
     # AUDJPY (real market) has its 5 completed weekdays full
@@ -433,10 +434,10 @@ def test_fix57_guard_and_weekend_skip():
         "real-market asset fetched on a Saturday"
     assert db2.count_total() == 5 * 1440 + 7921, db2.count_total()
     assert total == 7921, total  # only the OTC asset stored anything
-    print("PASS Fix 57f) guard holds (run_backfill called exactly "
-          f"once while one is running, {len(inc_calls)} incrementals "
-          "ran); weekend skip intact (AUDJPY skipped on Sat, "
-          "EURUSD_otc filled 7921 candles)")
+    print("PASS Fix 57f) [Fix 58] no backfill from the loop "
+          f"(run_backfill={len(bf_calls)}, {len(inc_calls)} "
+          "incrementals ran); weekend skip intact (AUDJPY skipped "
+          "on Sat, EURUSD_otc filled 7921 candles)")
 
 
 def main():

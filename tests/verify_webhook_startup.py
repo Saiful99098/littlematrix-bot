@@ -4,12 +4,15 @@ Reproduces the exact Render startup that crashed on 2026-11-25:
 WEBHOOK_URL set, DATA_MODE=db, COLLECTOR_ENABLED=true, real PTB
 run_webhook, mocked Telegram API (getMe/setWebhook succeed without
 network) and a fake Quotex session that SUCCEEDS (returns the bundled
-sample candles) so the collector backfill runs concurrently with the
-webhook bootstrap — the interleaving that died on Render with:
+sample candles).
 
-    telegram.error.NetworkError: Unknown error in HTTP implementation:
-    NoEventLoopError('Not currently running on any asynchronous event
-    loop. Available async backends: asyncio, trio')
+Fix 58 (2026-12-01): the 30-day backfill no longer runs at startup
+(it moved to the separate worker, bot/backfill_worker.py), so the
+startup interleaving that died on Render (backfill running
+concurrently with the webhook bootstrap) cannot happen anymore —
+and the DB must stay EMPTY at startup (no candles inserted). The
+collector loop only runs the 30-min incremental, whose first run
+is 30 min after startup — outside this script's 25s window.
 
 Run (FAKE token, no real login, temp SQLite DB):
 
@@ -17,8 +20,10 @@ Run (FAKE token, no real login, temp SQLite DB):
 
 SIGTERM makes PTB shut down cleanly and main() return 0.
 Expected verdict: PASS — "Application started", webhook port
-listening, backfill inserted candles, NO NoEventLoopError anywhere.
-If NoEventLoopError appears (or the app never starts), FAIL, exit 1.
+listening, NO backfill at startup (backfill_done=False,
+candles_in_db=0), NO NoEventLoopError anywhere.
+If NoEventLoopError appears (or the app never starts, or a
+startup backfill runs), FAIL, exit 1.
 """
 from __future__ import annotations
 
@@ -155,7 +160,7 @@ threading.Thread(target=_probe_port, daemon=True).start()
 import main as botmain  # noqa: E402
 
 print("VERIFY: webhook startup on Python", sys.version.split()[0],
-      "(fake token, mocked Telegram, fake Quotex backfill)", flush=True)
+      "(fake token, mocked Telegram, fake Quotex session)", flush=True)
 tb_text = ""
 try:
     code = botmain.main()
@@ -172,8 +177,10 @@ print(f"VERIFY: app_started={seen['app_started']} "
       f"backfill_done={seen['backfill_done']} candles_in_db={candles} "
       f"no_loop_error={seen['no_loop_error']}", flush=True)
 
-ok = (seen["app_started"] and port_up["ok"] and candles > 0
+ok = (seen["app_started"] and port_up["ok"] and candles == 0
+      and not seen["backfill_done"]
       and not seen["no_loop_error"] and "NoEventLoopError" not in tb_text)
-print("VERIFY:", "PASS — webhook startup works, no NoEventLoopError"
+print("VERIFY:", "PASS — webhook startup works, no startup backfill "
+      "(Fix 58), no NoEventLoopError"
       if ok else "FAIL — see lines above", flush=True)
 sys.exit(0 if ok else 1)

@@ -4,8 +4,9 @@ All flows are state machines stored in context.user_data.
 Data source:
 - DATA_MODE=db (Render): signals + CHECKER + every analysis tool read
   ONLY from the candle database (Postgres on Render, SQLite locally).
-  A background collector fills the DB (5-day backfill on startup,
-  then every 30 minutes). No Quotex login happens for signals, CHECKER
+  A background collector fills the DB every 30 minutes; the past
+  30 days are filled by a separate backfill collector (Fix 58).
+  No Quotex login happens for signals, CHECKER
   or any menu button — that is the anti-429 design, and what lets
   many members use the bot at once.
 - DATA_MODE=live + Quotex login in .env: fetch yesterday's 1-day
@@ -667,8 +668,8 @@ async def _catch_up_job(bot, chat_id, db=None, session_factory=None,
                 "missing minute(s) today, "
                 f"{result.get('incomplete_days_after', 0)} incomplete "
                 f"day(s) — {result.get('candles_inserted', 0)} new "
-                f"candles collected.{fail_note} The daily auto-backfill "
-                "will retry what is left.")
+                f"candles collected.{fail_note} The separate backfill "
+                "collector will retry what is left.")
     if msg is not None:
         try:
             await bot.edit_message_text(chat_id=chat_id,
@@ -957,7 +958,7 @@ async def _show_analysis_picker(query, context, tool):
     if not assets:
         await query.edit_message_text(
             f"{pe('cross')} No candles in the database yet.\n"
-            "The backfill collects the last 5 days first.",
+            "The separate backfill collector collects the last 30 days first.",
             reply_markup=back_keyboard(), parse_mode="HTML")
         return
     kb, page, total_pages = _analysis_picker_keyboard(assets, 0, tool)
@@ -978,7 +979,7 @@ async def _show_auto_picker(query, context, page):
     if not assets:
         await query.edit_message_text(
             f"{pe('cross')} No candles in the database yet.\n"
-            "The backfill collects the last 5 days first.",
+            "The separate backfill collector collects the last 30 days first.",
             reply_markup=back_keyboard(), parse_mode="HTML")
         return
     picked = context.user_data.get("autolive_picked") or set()
@@ -1124,7 +1125,7 @@ async def _show_sigch_picker(query, context):
     if not assets:
         await query.edit_message_text(
             f"{pe('cross')} No candles in the database yet.\n"
-            "The backfill collects the last 5 days first.",
+            "The separate backfill collector collects the last 30 days first.",
             reply_markup=back_keyboard(), parse_mode="HTML")
         return
     picked = context.user_data.get("sigch_picked") or set()
@@ -1560,7 +1561,7 @@ async def _show_fs_asset_picker(query, context, mode):
             return
         await query.edit_message_text(
             f"{pe('hourglass')} The database is still collecting — no candles yet. {pe('diamond')}\n"
-            "The backfill collects the last 5 days first. "
+            "The separate backfill collector collects the last 30 days first. "
             "Please try again in a bit.",
             reply_markup=back_keyboard(), parse_mode="HTML")
         return
@@ -3187,7 +3188,7 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
             db_assets.sort(key=lambda a: order.get(a, 999))
         if not db_assets:
             return (f"{pe('cross')} No candles for the selected assets in the database yet.\n"
-                    "The backfill collects the last 5 days first. "
+                    "The separate backfill collector collects the last 30 days first. "
                     "Please try again in a bit.")
         # Fix 43 (load test, 2026-11-30): the old code called
         # db.get_dates() (no asset) here — a full-table DISTINCT
@@ -3246,7 +3247,7 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
     dates, _available = available_signal_dates(db, asset, days)
     if not dates:
         return (f"{pe('cross')} No candles for {display_asset(asset)} in the database yet.\n"
-                "The backfill collects the last 5 days first. "
+                "The separate backfill collector collects the last 30 days first. "
                 "Please try again in a bit.")
     # Fix 33: the single-asset path also reads the SQL aggregation
     # (no raw candles into Python); the BW win% recomputation reads
@@ -3475,7 +3476,8 @@ async def _run_market(query, assets=None, context=None):
     if not assets:
         await query.edit_message_text(
             f"{pe('diamond')} Market Live {pe('chart')}\n"
-            "No candles in the database yet — the backfill is still running.",
+            "No candles in the database yet — the separate backfill "
+            "collector has not filled them yet.",
             reply_markup=back_keyboard(), parse_mode="HTML")
         return
     today = _today_date_str()
@@ -3773,7 +3775,7 @@ async def _run_bot_status(query, context=None):
         mode_text = "Sample (local)"
     db_text = (f"{'PostgreSQL' if s['backend'] == 'postgres' else 'SQLite'} — "
                f"{s['total_candles']} candles")
-    dates_text = ", ".join(s["dates"]) if s["dates"] else "none yet (backfill running)"
+    dates_text = ", ".join(s["dates"]) if s["dates"] else "none yet (backfill collector has not run yet)"
     per_asset = "\n".join(
         f"{display_asset(a)}: {n}" for a, n in sorted(s["by_asset"].items())) or "—"
     stream_status = s.get("live_stream_status")
@@ -3830,7 +3832,8 @@ async def _run_otc_board(query, context, user_id=None):
         if not has_rows:
             await query.edit_message_text(
                 f"{pe('chart')}{pe('diamond')} OTC Board {pe('green')}\n{DIVIDER}\n"
-                "No OTC assets in the database yet — the backfill is still running.",
+                "No OTC assets in the database yet — the separate "
+                "backfill collector has not filled them yet.",
                 reply_markup=back_keyboard(), parse_mode="HTML")
             return
         await query.edit_message_text(text, reply_markup=markup, parse_mode="HTML")
@@ -4040,7 +4043,7 @@ async def _run_ai_signal(query, context, assets=None, animate=True,
     if not assets:
         await query.edit_message_text(
             f"{pe('cross')} No candles in the database yet.\n"
-            "The backfill collects the last 5 days first. "
+            "The separate backfill collector collects the last 30 days first. "
             "Please try again in a bit.",
             reply_markup=back_keyboard(), parse_mode="HTML")
         return
@@ -4095,7 +4098,7 @@ async def _run_counter(query, assets=None, context=None):
     if not assets:
         await query.edit_message_text(
             f"{pe('cross')} No candles in the database yet.\n"
-            "The backfill collects the last 5 days first.",
+            "The separate backfill collector collects the last 30 days first.",
             reply_markup=back_keyboard(), parse_mode="HTML")
         return
     sections = []
@@ -4164,7 +4167,7 @@ async def _run_trend(query, assets=None, context=None):
     if not assets:
         await query.edit_message_text(
             f"{pe('cross')} No candles in the database yet.\n"
-            "The backfill collects the last 5 days first.",
+            "The separate backfill collector collects the last 30 days first.",
             reply_markup=back_keyboard(), parse_mode="HTML")
         return
     sections = []

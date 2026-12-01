@@ -403,46 +403,24 @@ class _StopLoop(Exception):
 
 def test_backfill_reruns_after_window_change():
     db = _tmp_db()
-    # collector_loop uses collector.dhaka_now() internally (real clock),
-    # so a fixed fake "now" disagrees with it the day after the test
-    # was written (backfill dates shift). Freeze the clock instead.
+    # run_backfill uses dhaka_now() internally for the window, so
+    # freeze the clock to keep the fake "now" in sync.
     now = datetime(2026, 11, 25, 12, 0, tzinfo=DHAKA)
     # Simulate the OLD half-day state: backfill marked done today,
     # but no window version recorded (old code never set it).
     db.set_state("backfill_done", "true")
     db.set_state("last_backfill", utc_iso(now))
-    # collector_loop must NOT skip the backfill: the window changed,
-    # so the missing afternoon halves must be collected.
+    # run_backfill must NOT skip: the window changed, so the missing
+    # afternoon halves must be collected. (Fix 58: the loop no
+    # longer starts a backfill — this calls run_backfill directly,
+    # the same function the separate worker uses.)
     _real_now = collector.dhaka_now
     collector.dhaka_now = lambda: now
-
-    async def _sleep_until_backfill_done(_seconds):
-        """Yield until the background startup backfill (Fix 55) sets
-        backfill_window to "full-day" (up to 10s), then end the
-        loop. The startup backfill is a background task now, so an
-        immediately-raising sleep would end the loop before it
-        runs. (backfill_done is already "true" in the simulated
-        old state, so the window version is the completion signal
-        — the old state never set it.)"""
-        for _ in range(200):
-            try:
-                if db.get_state("backfill_window") == "full-day":
-                    break
-            except Exception:
-                pass
-            await asyncio.sleep(0.05)
-        raise _StopLoop
-
     try:
-        try:
-            asyncio.run(collector.collector_loop(
-                db=db, session_factory=lambda: FakeSession(now=now),
-                sleep=_sleep_until_backfill_done))
-        except _StopLoop:
-            pass
+        asyncio.run(run_backfill(db, FakeSession(now=now), days=30, now=now))
     finally:
         collector.dhaka_now = _real_now
-    # The loop uses the BACKFILL_DAYS default (30 since Fix 52):
+    # BACKFILL_DAYS default (30 since Fix 52):
     # 30 completed days x 1440 + today 00:00-12:00 (721) = 43921/asset.
     assert db.count_total() == 2 * 43921, db.count_total()
     assert db.get_state("backfill_window") == "full-day"

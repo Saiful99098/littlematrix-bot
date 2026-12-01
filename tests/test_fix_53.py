@@ -25,12 +25,13 @@ handler already accepted any N and the filter has no day cap
 Tests:
 a) _backfill_already_done_today: True when last_backfill is today,
    False when yesterday / missing / window changed / not done.
-b) loop triggers the auto-backfill when the date changes to
-   tomorrow mid-run (startup skipped, clock advances past midnight).
+b) [Fix 58] loop NEVER triggers an auto-backfill when the date
+   changes to tomorrow mid-run (the daily auto-backfill moved to
+   the separate worker, bot/backfill_worker.py).
 c) loop does NOT trigger when last_backfill is today.
-d) loop does NOT start a second auto-backfill while one is running.
-e) auto-backfill fills only the missing dates (10-day DB + 30-day
-   backfill fills exactly the 20 missing days).
+d) [Fix 58] loop starts NO auto-backfill across cycles.
+e) [Fix 58] loop leaves the missing old days alone (only the
+   incremental runs; the worker fills them — see Fix 58e).
 f) Backtest Lab picker offers 1-30; tapping 15/20/25/30 stores it.
 """
 from __future__ import annotations
@@ -146,38 +147,40 @@ def _run_loop(db, session_factory, sleep):
 
 
 def test_fix53_loop_triggers_auto_backfill_after_midnight():
-    """The loop starts the auto-backfill by itself when the date
-    changes mid-run: startup skips (last_backfill is today), the
-    clock advances past midnight, the next cycle triggers it, and
-    last_backfill moves to tomorrow."""
+    """Fix 58: the loop NEVER triggers an auto-backfill anymore —
+    not even when the date changes mid-run. Startup skips
+    (last_backfill is today), the clock advances past midnight,
+    and the next cycles run only the incremental; last_backfill
+    stays yesterday. (The daily auto-backfill moved to the
+    separate worker, bot/backfill_worker.py.)"""
     db = _tmp_collector_db()
     today = datetime(2026, 11, 25, 23, 30, tzinfo=DHAKA)
     tomorrow = datetime(2026, 11, 26, 0, 30, tzinfo=DHAKA)
     db.set_state("backfill_done", "true")
     db.set_state("backfill_window", "full-day")
     db.set_state("last_backfill", utc_iso(today))
+    calls = []
+    orig = collector.run_backfill
+
+    async def _counting(*args, **kwargs):
+        calls.append(1)
+        return await orig(*args, **kwargs)
+
+    collector.run_backfill = _counting
     real_now = collector.dhaka_now
     collector.dhaka_now = lambda: today
     try:
-        # Fix 57 (2026-12-01): yields=80 (4s of real time per sleep
-        # call, was the default 40 = 2s). The backfill only gets
-        # iteration 2's sleep to finish before _StopLoop, and the
-        # Fix 57 throttle legitimately adds ~0.9s to a 30-day
-        # backfill (0.5s inter-batch pause + 0.02s yields between
-        # 5000-row store chunks). The old 2s budget was calibrated
-        # to the pre-throttle backfill (~2.3s) and had <0.5s of
-        # headroom; 4s keeps the same assertion (the backfill
-        # triggers and completes) with room for the throttle.
         _run_loop(db, lambda: FakeSession(now=collector.dhaka_now()),
-                  _DriveSleep(advance_to=tomorrow, yields=80))
+                  _DriveSleep(advance_to=tomorrow, yields=10, stop_on=3))
     finally:
+        collector.run_backfill = orig
         collector.dhaka_now = real_now
+    assert calls == [], calls
     last_bf = db.get_state("last_backfill")
-    assert last_bf and _dhaka_date_of(last_bf) == "2026-11-26", last_bf
-    assert db.count_total() > 0, "auto-backfill stored nothing"
-    print(f"PASS Fix 53b) loop triggers the auto-backfill after "
-          f"midnight — last_backfill is now 2026-11-26 (Dhaka), "
-          f"{db.count_total()} candles stored")
+    assert last_bf and _dhaka_date_of(last_bf) == "2026-11-25", last_bf
+    print("PASS Fix 53b) [Fix 58] loop does NOT trigger an "
+          "auto-backfill after midnight (run_backfill called 0 "
+          "times, last_backfill still 2026-11-25)")
 
 
 def test_fix53_loop_does_not_trigger_when_done_today():
@@ -227,8 +230,9 @@ class _BlockingSession(FakeSession):
 
 
 def test_fix53_loop_starts_only_one_auto_backfill():
-    """While an auto-backfill is still running, the next cycle must
-    NOT start a second one (guard flag)."""
+    """Fix 58: there is no auto-backfill to guard anymore — while
+    the date rolls over mid-run, the loop starts NO backfill at
+    all (run_backfill called 0 times across cycles)."""
     db = _tmp_collector_db()
     today = datetime(2026, 11, 25, 23, 30, tzinfo=DHAKA)
     tomorrow = datetime(2026, 11, 26, 0, 30, tzinfo=DHAKA)
@@ -251,16 +255,17 @@ def test_fix53_loop_starts_only_one_auto_backfill():
     finally:
         collector.run_backfill = orig
         collector.dhaka_now = real_now
-    assert len(calls) == 1, calls
-    print("PASS Fix 53d) loop starts only ONE auto-backfill while one "
-          "is running (run_backfill called exactly once)")
+    assert len(calls) == 0, calls
+    print("PASS Fix 53d) [Fix 58] loop starts NO auto-backfill "
+          "across cycles (run_backfill called 0 times)")
 
 
 def test_fix53_auto_backfill_fills_only_missing_days():
-    """End-to-end through the loop: a 10-day DB (2026-11-16..25)
-    + the auto-backfill after midnight fills exactly the 20
-    missing old days (2026-10-27..2026-11-15); a re-run would
-    insert 0 (Fix 52's smart skip, reused here)."""
+    """Fix 58: the loop NO LONGER fills the missing old days — a
+    10-day DB (2026-11-16..25) stays 10 days after midnight (the
+    20 missing days are the separate worker's job now, covered
+    by Fix 58e). Only the incremental runs (today 00:00-00:29,
+    2*30 = 60 candles)."""
     db = _tmp_collector_db()
     today = datetime(2026, 11, 25, 23, 30, tzinfo=DHAKA)
     tomorrow = datetime(2026, 11, 26, 0, 30, tzinfo=DHAKA)
@@ -272,26 +277,34 @@ def test_fix53_auto_backfill_fills_only_missing_days():
     db.set_state("backfill_done", "true")
     db.set_state("backfill_window", "full-day")
     db.set_state("last_backfill", utc_iso(today))
+    calls = []
+    orig = collector.run_backfill
+
+    async def _counting(*args, **kwargs):
+        calls.append(1)
+        return await orig(*args, **kwargs)
+
+    collector.run_backfill = _counting
     real_now = collector.dhaka_now
     collector.dhaka_now = lambda: today
     try:
-        # Fix 57 (2026-12-01): yields=80, same reason as 53b — the
-        # throttle adds ~0.7s to this 20-day backfill and the old
-        # 2s drive budget had no headroom for it.
         _run_loop(db, lambda: FakeSession(now=collector.dhaka_now()),
-                  _DriveSleep(advance_to=tomorrow, yields=80))
+                  _DriveSleep(advance_to=tomorrow, yields=10, stop_on=3))
     finally:
+        collector.run_backfill = orig
         collector.dhaka_now = real_now
-    assert _dhaka_date_of(db.get_state("last_backfill")) == "2026-11-26"
-    assert db.count_candles("USDMXN_otc", "2026-10-27") == 1440
-    assert db.count_candles("USDMXN_otc", "2026-11-15") == 1440
-    assert db.count_candles("EURUSD_otc", "2026-10-27") == 1440
-    assert len(db.get_dates()) == 31, db.get_dates()  # 30 + today
-    # Seeded 2*10*1440 = 28800; auto-backfill adds the 20 missing
-    # days (2*20*1440 = 57600) + today 00:00-00:30 (2*31 = 62).
-    assert db.count_total() == 28800 + 57600 + 62, db.count_total()
-    print("PASS Fix 53e) auto-backfill fills exactly the 20 missing "
-          "old days (57600 new) + today 00:00-00:30; 31 dates in DB")
+    assert calls == [], calls
+    assert _dhaka_date_of(db.get_state("last_backfill")) == "2026-11-25"
+    assert db.count_candles("USDMXN_otc", "2026-10-27") == 0
+    assert db.count_candles("USDMXN_otc", "2026-11-15") == 0
+    assert len(db.get_dates()) == 11, db.get_dates()  # 10 seeded + today
+    # Seeded 2*10*1440 = 28800; only the incremental adds today
+    # 00:00-00:29 (2*30 = 60 — the still-forming 00:30 minute is
+    # not stored). The 20 missing old days stay missing.
+    assert db.count_total() == 28800 + 60, db.count_total()
+    print("PASS Fix 53e) [Fix 58] loop leaves the 20 missing old "
+          "days alone (only the incremental's 60 candles added); "
+          "11 dates in DB")
 
 
 def test_fix53_backtest_picker_offers_30_days():

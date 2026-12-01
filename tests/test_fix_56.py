@@ -28,12 +28,11 @@ e) after verification the extra sessions are closed and only 1
    session remains (normal mode resumed).
 f) a 403 on one session does not stop the other two.
 g) the 429 rule is preserved per session (rest, retry once).
-h) the loop auto-trigger condition (backfill running / catch-up
-   running / backfill not done today / gaps below threshold / all
-   clear).
+h) [Fix 58] the loop auto-trigger is GONE
+   (catch_up_auto_trigger_ok removed).
 i) the loop does NOT auto-start catch-up when there are no gaps.
-j) the loop DOES auto-start catch-up when the backfill is done and
-   gaps exceed the threshold.
+j) [Fix 58] the loop does NOT auto-start catch-up even when gaps
+   exceed the threshold (manual button only).
 """
 from __future__ import annotations
 
@@ -410,12 +409,12 @@ def test_fix56_403_on_one_session_does_not_stop_others():
     for asset in ("USDMXN_otc", "EURUSD_otc"):
         assert db.count_candles(asset, "2026-12-01") == 721, asset
     # Incomplete (backfill never ran) -> backfill_done reset so the
-    # daily auto-backfill retries tomorrow.
+    # separate backfill collector retries it on its next run.
     assert db.get_state("backfill_done") == "false", \
         db.get_state("backfill_done")
     print("PASS Fix 56f) 403 on the backfill session does not stop "
           "live + incremental; failure reported, backfill left for "
-          "the daily auto-backfill")
+          "the separate backfill collector")
 
 
 def test_fix56_429_rule_per_session():
@@ -477,49 +476,14 @@ def test_fix56_429_rule_per_session():
 
 
 def test_fix56_auto_trigger_condition():
-    """h) Loop auto-trigger condition: False when the backfill is
-    running, when a catch-up is running, when the backfill has
-    not run today, or when gaps are below threshold; True only
-    when the backfill is done and gaps exceed the threshold."""
-    db = _tmp_collector_db()
-    now = datetime(2026, 12, 1, 12, 0, tzinfo=DHAKA)
-    # Mid-day hole (starts 01:00, after the first 00:00 candle) so
-    # find_gaps() sees it — the auto-trigger's second stage needs
-    # a real hole, not a gap before the first candle.
-    big = _range_hhmms(1, 0, 150)  # 150 min missing on USDMXN
-    _load_today_with_gaps(db, "USDMXN_otc", "2026-12-01", big, 100)
-    _load_today_with_gaps(db, "EURUSD_otc", "2026-12-01",
-                          frozenset(), 200)
-    # Backfill not done today -> False (even with big gaps).
-    db.set_state("backfill_done", "false")
-    db.set_state("last_backfill", utc_iso(now - timedelta(days=1)))
-    assert collector.catch_up_auto_trigger_ok(
-        db, False, False, now) is False
-    # Backfill done today, nothing running -> True.
-    db.set_state("backfill_done", "true")
-    db.set_state("backfill_window", "full-day")
-    db.set_state("last_backfill", utc_iso(now))
-    assert collector.catch_up_auto_trigger_ok(
-        db, False, False, now) is True
-    # Backfill running -> False.
-    assert collector.catch_up_auto_trigger_ok(
-        db, True, False, now) is False
-    # Catch-up already running -> False.
-    assert collector.catch_up_auto_trigger_ok(
-        db, False, True, now) is False
-    # Gaps below threshold -> False.
-    db2 = _tmp_collector_db()
-    _load_today_with_gaps(db2, "USDMXN_otc", "2026-12-01",
-                          frozenset(), 100)
-    _load_today_with_gaps(db2, "EURUSD_otc", "2026-12-01",
-                          frozenset(), 200)
-    db2.set_state("backfill_done", "true")
-    db2.set_state("backfill_window", "full-day")
-    db2.set_state("last_backfill", utc_iso(now))
-    assert collector.catch_up_auto_trigger_ok(
-        db2, False, False, now) is False
-    print("PASS Fix 56h) auto-trigger condition: only when backfill "
-          "done + big gaps + nothing running")
+    """h) [Fix 58] The loop auto-trigger is GONE: the
+    catch_up_auto_trigger_ok helper no longer exists (the loop
+    never auto-starts a catch-up anymore — only the manual
+    dashboard button does)."""
+    assert not hasattr(collector, "catch_up_auto_trigger_ok"), \
+        "auto-trigger helper still exists"
+    print("PASS Fix 56h) [Fix 58] loop auto-trigger removed "
+          "(catch_up_auto_trigger_ok gone)")
 
 
 def test_fix56_loop_does_not_auto_start_when_no_gaps():
@@ -554,13 +518,12 @@ def test_fix56_loop_does_not_auto_start_when_no_gaps():
 
 
 def test_fix56_loop_auto_starts_when_gaps_big():
-    """j) The loop DOES auto-start catch-up when the backfill is
-    done today and gaps exceed the threshold."""
+    """j) [Fix 58] The loop does NOT auto-start catch-up anymore —
+    not even when the backfill is done today and gaps exceed the
+    threshold. Only the manual dashboard button starts it now."""
     db = _tmp_collector_db()
     now = datetime(2026, 12, 1, 12, 0, tzinfo=DHAKA)
-    # Mid-day hole (starts 01:00, after the first 00:00 candle) so
-    # find_gaps() sees it — the auto-trigger's second stage needs
-    # a real hole, not a gap before the first candle.
+    # Mid-day hole (starts 01:00, after the first 00:00 candle).
     big = _range_hhmms(1, 0, 180)  # 180 min missing on USDMXN
     _load_today_with_gaps(db, "USDMXN_otc", "2026-12-01", big, 100)
     _load_today_with_gaps(db, "EURUSD_otc", "2026-12-01",
@@ -585,9 +548,9 @@ def test_fix56_loop_auto_starts_when_gaps_big():
     finally:
         collector.run_catch_up = orig
         collector.dhaka_now = real_now
-    assert len(calls) >= 1, calls
-    print("PASS Fix 56j) loop auto-starts catch-up when backfill done "
-          f"+ big gaps (run_catch_up called {len(calls)}x)")
+    assert len(calls) == 0, calls
+    print("PASS Fix 56j) [Fix 58] loop does NOT auto-start catch-up "
+          "even with big gaps (run_catch_up called 0x)")
 
 
 def main():
