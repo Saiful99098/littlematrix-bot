@@ -80,6 +80,50 @@ def dhaka_now():
     return datetime.now(DHAKA)
 
 
+def is_otc_asset(asset):
+    """True when the asset is an OTC pair (normalized name ends
+    with _otc). Real-market assets have no suffix (e.g. AUDJPY).
+    OTC assets trade 7 days a week; real markets close Sat/Sun
+    (Fix 54)."""
+    return normalize_asset_name(asset).endswith("_otc")
+
+
+def is_weekend_dhaka(value):
+    """True when the given Dhaka date is a Saturday or Sunday.
+
+    Accepts a date, a datetime, or a 'YYYY-MM-DD' string. A
+    datetime is converted to Dhaka time first — a UTC Saturday
+    22:00 is already Sunday in Dhaka, so the UTC weekday would
+    be wrong. A naive datetime is read as Dhaka wall time (the
+    bot works in Dhaka time; dhaka_now() is aware). Returns
+    False for unparseable input.
+    """
+    if isinstance(value, str):
+        try:
+            d = datetime.strptime(value, "%Y-%m-%d").date()
+        except ValueError:
+            return False
+        return d.weekday() >= 5
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            d = value.date()
+        else:
+            d = value.astimezone(DHAKA).date()
+        return d.weekday() >= 5
+    try:
+        return value.weekday() >= 5
+    except AttributeError:
+        return False
+
+
+def _skip_asset_on_date(asset, value):
+    """True when (asset, date) must not be collected (Fix 54): a
+    real-market asset on a Sat/Sun Dhaka date — the market is
+    closed, no data exists, and fetching only wastes time (the
+    batch fetches time out). OTC assets trade every day."""
+    return not is_otc_asset(asset) and is_weekend_dhaka(value)
+
+
 def backfill_dates(n_days=None, now=None):
     """Date strings of the last n completed days (yesterday first).
 
@@ -493,6 +537,8 @@ def _backfill_seconds_back(db, asset, dates, oldest_start, now):
     is skipped gracefully by the caller (raw is None/empty).
     """
     for d in dates:
+        if _skip_asset_on_date(asset, d):
+            continue  # Fix 54: real-market assets are closed Sat/Sun
         if db.count_candles(asset, d) < CANDLES_PER_DAY:
             return fetch_seconds_back(oldest_start, now)
     return _tail_seconds_back(db, asset, oldest_start, now)
@@ -505,8 +551,12 @@ def _asset_backfill_complete(db, asset, dates, now):
     so a restart resumes instead of re-fetching everything. Today is
     included because a restart must still top today up."""
     for d in dates:
+        if _skip_asset_on_date(asset, d):
+            continue  # Fix 54: closed Sat/Sun, nothing expected
         if db.count_candles(asset, d) < CANDLES_PER_DAY:
             return False
+    if _skip_asset_on_date(asset, now.date()):
+        return True  # Fix 54: real-market asset closed today (Sat/Sun)
     end_of_day = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
     start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     expected_today = int((min(now, end_of_day) - start).total_seconds() // 60)
@@ -747,6 +797,17 @@ async def run_incremental(db, session, now=None):
                            len(missing), ", ".join(sorted(missing)[:10]),
                            f" +{len(missing) - 10} more" if len(missing) > 10 else "")
             assets = list(assets) + missing
+    if is_weekend_dhaka(now.date()):
+        # Fix 54: real-market assets are closed Sat/Sun (Dhaka) —
+        # fetching them returns nothing and wastes time. OTC
+        # assets trade 7 days a week, so they still run.
+        real = [a for a in assets if not is_otc_asset(a)]
+        if real:
+            logger.info("collector: %s — skipping %d real-market asset(s) "
+                        "(market closed): %s",
+                        now.strftime("%A"), len(real),
+                        ", ".join(sorted(real)[:10]))
+            assets = [a for a in assets if is_otc_asset(a)]
     logger.info("collector: %d-minutely run starting — %d assets, window %s..%s Dhaka",
                 mins, len(assets),
                 start.astimezone(DHAKA).strftime("%H:%M"),
@@ -908,11 +969,19 @@ def _backfill_already_done_today(db, now=None):
 # Background loop (started from main.py post_init)
 # ---------------------------------------------------------------------------
 async def collector_loop(db=None, session_factory=None, sleep=None, bot=None):
-    """Backfill once, then an incremental run every COLLECTOR_INTERVAL_SECONDS, forever.
+    """Backfill once (in the background), then an incremental run
+    every COLLECTOR_INTERVAL_SECONDS, forever.
 
     Plus a daily auto-backfill after midnight Dhaka (Fix 53): each
     cycle, if the backfill has not run today, it starts as a
     background task — the incremental runs keep going, never blocked.
+
+    Fix 55: the STARTUP backfill also runs as a background task
+    (it used to be awaited here, so a 30-day backfill blocked the
+    incremental loop for hours and today's data stopped — after
+    the 2026-12-01 00:13 deploy, Last collection stayed at
+    2026-11-30 23:46:46). After any successful backfill, today's
+    gaps are filled too (gaps that formed while the backfill ran).
 
     session_factory: callable returning a SharedQuotexSession
     (tests inject a fake one). sleep: awaitable seconds (tests inject
@@ -958,50 +1027,59 @@ async def collector_loop(db=None, session_factory=None, sleep=None, bot=None):
                 pass
             _safe_set_state(db, "quotex_session", "disconnected (between runs)")
 
-    # --- backfill first (skip if already done today) ---
-    # The backfill also re-runs when the window version changed
-    # (e.g. half-day -> full-day), so the missing half of every day
-    # gets collected instead of being skipped as "done".
-    if _backfill_already_done_today(db):
+    async def _today_gap_fill():
+        """Fill today's missing minutes after a backfill (Fix 55).
+
+        The backfill fetches each asset once, so gaps that form
+        WHILE it runs (live-stream disconnects — the owner,
+        2026-12-01: 00:20-00:27, 03:37-03:42 and more) are still
+        missing when it finishes. This pass reuses fill_gaps()
+        for today's Dhaka date, so only the missing minutes are
+        fetched (one span per asset, 3 at a time). Best effort: a
+        429 (or any failure) is logged and skipped — the next
+        30-min incremental run covers recent gaps and tomorrow's
+        backfill retries the rest. Never raises. Returns the
+        fill_gaps() tuple, or None when it did not run.
+        """
+        today = dhaka_now().strftime("%Y-%m-%d")
         try:
-            last_bf = db.get_state("last_backfill")
+            assets = db.get_assets()
         except Exception:
-            last_bf = "?"
-        logger.info("collector: backfill already done today (%s), skipping", last_bf)
-    else:
+            assets = []
+        if is_weekend_dhaka(today):
+            # Fix 54: real-market assets are closed Sat/Sun —
+            # nothing to fill for them, only OTC trades.
+            assets = [a for a in assets if is_otc_asset(a)]
+        logger.info("collector: backfill done — filling today's gaps (%s)",
+                    today)
+        session = session_factory()
         try:
-            result = await _one_run("backfill")
+            await session.connect()
+            return await fill_gaps(db, session, date_str=today,
+                                   assets=assets)
+        except quotex_client.QuotexRateLimited as exc:
+            logger.warning("collector: today gap-fill hit 429 (%s) — "
+                           "skipping, next incremental run will cover "
+                           "recent gaps", exc)
+            return None
         except Exception as exc:
-            logger.warning("collector: backfill run crashed: %s", exc)
-            result = False
-        if result == "rate_limited":
-            logger.info("collector: backfill hit 429, retrying in %d minutes",
-                        config.COLLECTOR_429_RETRY_MINUTES)
-            await sleep(retry_wait)
-            result = await _one_run("backfill")
-            if result == "rate_limited":
-                logger.warning("collector: backfill hit 429 again, "
-                               "will retry on the next cycle")
-        if result is False:
-            # A failed login (e.g. transient 403) used to cost the
-            # whole run until the next cycle — the owner, 2026-11-27:
-            # the 17:45 run died on "Error on access page: 403" while
-            # the stream logged in fine 2 minutes later. Retry once
-            # after a short wait instead of waiting the full interval.
-            logger.info("collector: backfill failed (e.g. login 403), "
-                        "retrying once in %d seconds",
-                        config.COLLECTOR_FAILED_RUN_RETRY_SECONDS)
-            await sleep(config.COLLECTOR_FAILED_RUN_RETRY_SECONDS)
-            result = await _one_run("backfill")
-        if result is True:
-            log_status_summary(db, "collector: backfill done")
+            logger.warning("collector: today gap-fill failed: %s", exc)
+            return None
+        finally:
+            try:
+                await session.close()
+            except Exception:
+                pass
 
     async def _auto_backfill_runner():
-        """One background daily auto-backfill run (Fix 53).
+        """One background backfill run (Fix 53; Fix 55: also the
+        startup backfill).
 
-        Same 429 rule as the startup path: rest 10 minutes, retry
-        once, then stop until tomorrow. A transient failure (e.g.
-        403) also gets one retry after a short wait. Never raises —
+        Same 429 rule as the old startup path: rest 10 minutes,
+        retry once, then stop until tomorrow. A transient failure
+        (e.g. 403) also gets one retry after a short wait. After a
+        successful backfill, today's gaps are filled too (Fix 55)
+        — gaps that formed while the backfill ran. Never raises —
         the loop must keep running even if the backfill fails.
         Returns the _one_run result (True / "rate_limited" / False).
         """
@@ -1034,7 +1112,39 @@ async def collector_loop(db=None, session_factory=None, sleep=None, bot=None):
                 result = False
         if result is True:
             log_status_summary(db, "collector: auto backfill done")
+            await _today_gap_fill()
         return result
+
+    # Guard state shared by the startup backfill and the daily
+    # auto-backfill check (Fix 55): at most one backfill runs at a
+    # time; the loop check below reuses this same task handle, so
+    # it never starts a second backfill while the startup one is
+    # still running.
+    auto_bf_task = None
+    auto_bf_failed_for = None
+    auto_bf_skip_logged_for = None
+
+    # --- backfill first (skip if already done today) ---
+    # The backfill also re-runs when the window version changed
+    # (e.g. half-day -> full-day), so the missing half of every day
+    # gets collected instead of being skipped as "done".
+    if _backfill_already_done_today(db):
+        try:
+            last_bf = db.get_state("last_backfill")
+        except Exception:
+            last_bf = "?"
+        logger.info("collector: backfill already done today (%s), skipping", last_bf)
+    else:
+        # Fix 55: run it as a background task, do NOT await it —
+        # awaiting a 30-day backfill (6-10 hours) blocked the
+        # 30-min incremental loop entirely (2026-12-01: Last
+        # collection stuck at 2026-11-30 23:46:46, every asset
+        # grew the same live-stream disconnect gaps). The loop
+        # below starts at once, so the incremental runs keep
+        # collecting today's data while the backfill runs.
+        logger.info("collector: backfill running in background — "
+                    "incremental collector active")
+        auto_bf_task = asyncio.create_task(_auto_backfill_runner())
 
     # --- then every COLLECTOR_INTERVAL_SECONDS, forever ---
     # Daily auto-backfill (Fix 53): the backfill used to run only on
@@ -1047,9 +1157,6 @@ async def collector_loop(db=None, session_factory=None, sleep=None, bot=None):
     # auto-backfill runs at a time (guard); a failed run is not
     # retried until tomorrow (no hammering); the "already done"
     # skip is logged at most once a day.
-    auto_bf_task = None
-    auto_bf_failed_for = None
-    auto_bf_skip_logged_for = None
     while True:
         await sleep(interval)
         try:

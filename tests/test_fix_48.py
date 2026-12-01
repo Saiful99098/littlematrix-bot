@@ -50,12 +50,19 @@ def main():
     try:
         assert db.backend == "sqlite", db.backend
         asset = "BTCUSD_otc"
-        today = datetime.now().date()
+        # Fix 54 (test fix, 2026-12-01): seed by the DHAKA date, not
+        # the system (UTC) date — between 00:00-06:00 Dhaka the UTC
+        # date is the previous day, so the old code seeded up to
+        # yesterday while ai_next_signal reads today (Dhaka) and
+        # found no candles (len(recent) < 21 -> early return, all
+        # checks None). The engine was correct; the test seeded the
+        # wrong dates.
+        from zoneinfo import ZoneInfo
+        today = datetime.now(ZoneInfo("Asia/Dhaka")).date()
         dates = [(today - timedelta(days=i)).strftime("%Y-%m-%d")
                  for i in range(5, -1, -1)]
         n = _seed_fast(db, [asset], dates)
         assert n == 6 * 1440, n
-        from zoneinfo import ZoneInfo
         now = datetime.now(ZoneInfo("Asia/Dhaka"))
         next_min = (now.replace(second=0, microsecond=0)
                     + timedelta(minutes=1))

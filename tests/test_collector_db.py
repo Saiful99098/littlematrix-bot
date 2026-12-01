@@ -401,10 +401,6 @@ class _StopLoop(Exception):
     """Raised by the fake sleep to end collector_loop after one pass."""
 
 
-async def _stop_sleep(_seconds):
-    raise _StopLoop
-
-
 def test_backfill_reruns_after_window_change():
     db = _tmp_db()
     # collector_loop uses collector.dhaka_now() internally (real clock),
@@ -419,11 +415,29 @@ def test_backfill_reruns_after_window_change():
     # so the missing afternoon halves must be collected.
     _real_now = collector.dhaka_now
     collector.dhaka_now = lambda: now
+
+    async def _sleep_until_backfill_done(_seconds):
+        """Yield until the background startup backfill (Fix 55) sets
+        backfill_window to "full-day" (up to 10s), then end the
+        loop. The startup backfill is a background task now, so an
+        immediately-raising sleep would end the loop before it
+        runs. (backfill_done is already "true" in the simulated
+        old state, so the window version is the completion signal
+        — the old state never set it.)"""
+        for _ in range(200):
+            try:
+                if db.get_state("backfill_window") == "full-day":
+                    break
+            except Exception:
+                pass
+            await asyncio.sleep(0.05)
+        raise _StopLoop
+
     try:
         try:
             asyncio.run(collector.collector_loop(
                 db=db, session_factory=lambda: FakeSession(now=now),
-                sleep=_stop_sleep))
+                sleep=_sleep_until_backfill_done))
         except _StopLoop:
             pass
     finally:

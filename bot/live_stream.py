@@ -50,6 +50,8 @@ from .collector import (
     day_window_utc,
     dhaka_now,
     fetch_seconds_back,
+    is_otc_asset,
+    is_weekend_dhaka,
     recent_otc_assets_missing,
     rows_from_raw,
 )
@@ -777,10 +779,16 @@ async def _poll_loop(db, session, sleep, assets=(), never_cool=None):
         # broken subscription — reconnect (the tail-fill on
         # reconnect closes its gap). Assets that never ticked in
         # this run (closed market) never trigger this.
+        # Fix 54: on Sat/Sun (Dhaka) real-market assets are closed —
+        # they never tick, so they must not count as "silent" or
+        # "never ticked" and must not trigger a reconnect. OTC
+        # assets trade 7 days a week.
+        weekend = is_weekend_dhaka(dhaka_now().date())
         fresh = [a for a, ts in last_tick.items()
                  if now_s - ts <= stale_after]
         silent = [a for a, ts in last_tick.items()
-                  if now_s - ts > stale_after]
+                  if now_s - ts > stale_after
+                  and not (weekend and not is_otc_asset(a))]
         if silent and fresh:
             shown = ", ".join(sorted(silent)[:10])
             extra = (f" +{len(silent) - 10} more"
@@ -812,6 +820,7 @@ async def _poll_loop(db, session, sleep, assets=(), never_cool=None):
             now_mono = time.monotonic()
             never = [a for a in expected
                      if a not in last_tick
+                     and not (weekend and not is_otc_asset(a))
                      and now_mono - never_cool.get(a, 0)
                      > _NEVER_TICKED_COOLDOWN_SECONDS]
             if never:
