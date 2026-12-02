@@ -3037,6 +3037,14 @@ def _top_up_bw_hours(kept, dropped, floor_wr, min_per_hour=3,
                      max_per_hour=6, max_total=12):
     """Fix 38 — minimum-per-hour guarantee for Blackout/Whiteout FS.
 
+    Fix 63 (the owner, 2026-12-02): this helper is NO LONGER
+    CALLED by any FS path — the per-hour top-up is off in all
+    four modes, so hours vary naturally (some 1-2, some 3-6,
+    some empty) instead of every hour being force-filled to
+    exactly 3, which looked artificially made. The helper is
+    kept (and its unit tests kept) for reference; the behaviour
+    below is what it used to do.
+
     Fix 30 drops the Fix 24 sparse-hour fills (below the typed %),
     so at max % + max days a BW hour can end up with 0-1 signals
     even though candidates exist just below the typed %. This tops
@@ -3208,10 +3216,11 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
     majority vote over the last N completed days with data.
     SELECT ALL: the same for every asset in the DB for this mode,
     then the cross-asset filter — Fix 24 (the owner, 2026-11-29):
-    per-hour round-robin (each hour's best 2-3 first, min 2-3/hour,
-    max 6/hour), tiered ranking (90%+ first), 7-min gap enforced,
-    sparse hours filled with slightly lower-% signals down to
-    max(typed% - 20, 60%). Blackout/whiteout use the T-1 engine
+    tiered ranking (90%+ first), 7-min gap enforced, max 6/hour.
+    Fix 63 (the owner, 2026-12-02): the per-hour round-robin and
+    sparse-hour fill are OFF — hours vary naturally (some 1-2,
+    some 3-6, some empty) instead of every hour being force-filled
+    to exactly 3. Blackout/whiteout use the T-1 engine
     (see signal_engine.generate_prev_minute_signals_from_stats) and print
     WITHOUT a direction. Fix 33: the candles are NO LONGER loaded
     into Python at all — CandleDB.get_minute_stats() aggregates
@@ -3325,41 +3334,35 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
         if not all_signals:
             return (f"{pe('cross')} No signals found after the filter.\n"
                     "Try another window, or wait for the next collection run.")
-        # Fix 24 (the owner, 2026-11-29): per-hour round-robin
-        # (each hour's best 2-3 first, min 2-3/hour, max 6/hour),
-        # tiered ranking (90%+ first), 7-min gap enforced, sparse
-        # hours filled down to the floor.
+        # Fix 24 (the owner, 2026-11-29): tiered ranking (90%+
+        # first), 7-min gap enforced, max 6/hour, per-2h cap.
+        # Fix 63 (the owner, 2026-12-02): the per-hour round-robin
+        # and sparse-hour fill are OFF — min_per_hour=0, so hours
+        # vary naturally (some 1-2, some 3-6, some empty) instead
+        # of every hour being force-filled to exactly 3, which
+        # looked artificially made. Validation (Fix 61) still
+        # applies to every kept signal.
         kept = cross_asset_filter(all_signals, min_win_rate=min_wr,
-                                  apply_gap=True, min_per_hour=3,
+                                  apply_gap=True, min_per_hour=0,
                                   floor_win_rate=floor_wr)
         # Fix 30: Backtest Lab filter win% check on top (after the
-        # round-robin, so the hour distribution is preserved).
+        # filter, so the hour distribution is preserved).
         # Sparse-hour fills below the typed % are dropped here.
         # Fix 33: the BW recomputation reads the aggregated
         # T-minute (calls, puts) instead of the raw days data.
-        # Fix 38: BW only — top sparse hours back up from the
-        # dropped candidates (best true win% first, down to the
-        # floor), so every hour gets at least 2-3 signals while
-        # candidates exist. OTC / Real Market keep the Fix 30
-        # drop with no re-fill.
+        # Fix 63 (the owner, 2026-12-02): the Fix 38 / Fix 61
+        # per-hour top-up is OFF in all four modes — no hour is
+        # force-filled from the dropped candidates anymore.
         # Fix 61: validation is enforced here too (selection >=
-        # typed% AND validation >= val_floor). Sparse hours are
-        # then topped up in ALL FOUR modes from the dropped
-        # candidates — validation >= 60% first, then the old
-        # rule — so no hour is left empty while candidates exist.
+        # typed% AND validation >= val_floor).
         if is_bw:
-            kept, _removed, _dropped = _filter_win_rate(
+            kept, _removed = _filter_win_rate(
                 kept, min_wr, None, is_bw, stats_by_asset=all_stats,
-                val_floor=val_floor, val_stats_by_asset=val_stats,
-                return_dropped=True)
-            kept = _top_up_bw_hours(kept, _dropped, floor_wr,
-                                    min_per_hour=3)
+                val_floor=val_floor, val_stats_by_asset=val_stats)
         elif validation_on:
-            kept, _removed, _dropped = _filter_win_rate(
+            kept, _removed = _filter_win_rate(
                 kept, min_wr, None, is_bw, stats_by_asset=None,
-                val_floor=val_floor, return_dropped=True)
-            kept = _top_up_bw_hours(kept, _dropped, floor_wr,
-                                    min_per_hour=3)
+                val_floor=val_floor)
         else:
             kept, _removed = _filter_win_rate(
                 kept, min_wr, None, is_bw, stats_by_asset=None)
@@ -3517,8 +3520,11 @@ async def _compute_futures_text(context, start, end):
                 detail = "; ".join(html.escape(str(f)) for f in failed[:3]) if failed else "No reason reported"
                 return (f"{pe('cross')} No data found for any asset.\n{detail}\n"
                         "Check the Quotex login / 429 and try again.")
+            # Fix 63 (the owner, 2026-12-02): min-per-hour top-up
+            # is OFF here too (min_per_hour=0) — hours vary
+            # naturally, like the db path.
             kept = cross_asset_filter(all_signals, min_win_rate=min_wr,
-                                      apply_gap=True, min_per_hour=3,
+                                      apply_gap=True, min_per_hour=0,
                                       floor_win_rate=floor_wr)
             # Fix 30: Backtest Lab filter win% check on top (after the
             # round-robin). 1-day live data has win_rate 1.0, so

@@ -305,7 +305,11 @@ def test_fix41_otc_unchanged():
     stats (9 days -> 6+3), validation annotation, Fix 30 with
     the validation floor (N=9 -> 60%), and the two-tier
     top-up. The OLD pipeline comparison (no validation at all)
-    lives in test_fix_61's N<6 test."""
+    lives in test_fix_61's N<6 test. Fix 63 (the owner,
+    2026-12-02): the per-hour top-up is OFF in all four
+    modes, so the recomputed pipeline here is the Fix 63 one
+    — cross_asset_filter(min_per_hour=0), no _top_up_bw_hours
+    call."""
     db, tmp = _tmp_db()
     assets = [f"AST{i:02d}_otc" for i in range(10)]
     for ai, asset in enumerate(assets):
@@ -331,14 +335,13 @@ def test_fix41_otc_unchanged():
             n_days=len(sel_dates)))
     annotate_validation(all_signals, val_stats)
     kept = cross_asset_filter(all_signals, min_win_rate=0.92,
-                              apply_gap=True, min_per_hour=3,
+                              apply_gap=True, min_per_hour=0,
                               floor_win_rate=0.72)
     kept, _rem, dropped = handlers._filter_win_rate(
         kept, 0.92, None, False, stats_by_asset=None,
         val_floor=validation_floor(len(DATES_9)),
         return_dropped=True)
-    kept = handlers._top_up_bw_hours(kept, dropped, 0.72,
-                                     min_per_hour=3)
+    # Fix 63: NO top-up — the dropped candidates stay dropped.
     expected = {(s["asset"].upper().replace("_OTC", "-OTC"), s["hhmm"])
                 for s in kept}
     got = {(a, h) for a, h, _ in _signal_lines(text)}

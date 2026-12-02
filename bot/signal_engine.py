@@ -34,6 +34,10 @@ Decisions agreed with the owner (see blueprint.md):
   sparse hour with slightly lower-% signals (5-point steps down to
   a floor of max(typed% - 20, 60%)). The DB now holds 10 days, so
   the days picker offers 1-10 days.
+- Fix 63 (the owner, 2026-12-02): the per-hour top-up is OFF —
+  hours vary naturally (some 1-2, some 3-6, some empty) instead
+  of every hour being force-filled to exactly 3. Tiered ranking,
+  max 6/hour, 7-min gap and the per-2h cap are unchanged.
 - BLACKOUT / WHITEOUT (2026-11-27): signal(T) comes from the T-1
   minute's candle on each selected day — BLACKOUT flips it, WHITEOUT
   keeps it — majority vote across days. The printed line carries NO
@@ -699,6 +703,13 @@ def cross_asset_filter(all_signals, max_per_hour=6, max_total=12,
       is off in the FS generators. A signal is never invented: if
       an hour has fewer than min_per_hour even at the floor, it
       keeps what it has.
+    Fix 63 (the owner, 2026-12-02): the FS menu now passes
+    min_per_hour=0, so the round-robin and sparse-hour fill above
+    do NOT run in production — the old path below (global ranking
+    with caps) is the live behaviour, and hours vary naturally
+    (some 1-2, some 3-6, some empty). The min_per_hour>0 path is
+    kept for the unit tests and for any caller that still wants
+    the guarantee.
     apply_gap: True keeps the original behaviour (Auto Live Signal
     uses the default); the FUTURES SIGNAL menu used to pass False
     (the owner, 2026-11-27, replaced the gap with a user-typed
@@ -1062,12 +1073,12 @@ def generate_prev_minute_signals_from_stats(stats, asset, start="00:00",
 # days into a SELECTION window (older days: pick the signals) and
 # a VALIDATION window (most recent days: prove the pick still
 # holds). A slot must pass BOTH. Ranking is validation-first.
-# The per-hour floor is preserved: validation is applied strictly
-# first, then sparse hours are topped up step by step (see
-# handlers._top_up_bw_hours) — validation floor 60%, then the old
-# rule. Nothing else changes: the majority vote, the strength
-# cascade, the 7-min gap, the per-hour caps and the Fix 24
-# round-robin all work on the SELECTION win rate as before.
+# Fix 63 (the owner, 2026-12-02): the per-hour top-up is OFF —
+# validation is applied strictly and no sparse hour is topped
+# up afterwards, so hours vary naturally (some 1-2, some 3-6,
+# some empty). Nothing else changes: the majority vote, the
+# strength cascade, the 7-min gap and the per-hour caps all work
+# on the SELECTION win rate as before.
 # Validation needs >= 6 days; fewer days keep the old behaviour
 # exactly (there is nothing meaningful to split).
 

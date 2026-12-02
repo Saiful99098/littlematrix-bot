@@ -150,8 +150,11 @@ def _run_bw_e2e(mode):
 
 def test_fix38_e2e_blackout_hours_filled():
     """(e) Blackout end-to-end: every hour in 00:00-02:59 ends with
-    >= 2 signals (all topped up from the floor), in BW format
-    (no direction on the lines)."""
+    >= 2 signals in BW format (no direction on the lines). Fix 63
+    (the owner, 2026-12-02): the per-hour top-up is OFF, so the
+    hours are filled by validation-passing signals only — the
+    forced 8/9 (TRUE win% 0.89 < typed 92%) signals stay dropped
+    and are NOT restored from the floor."""
     text, lines, per_hour = _run_bw_e2e("BLACKOUT")
     assert lines, text[:500]
     for hour in ("00", "01", "02"):
@@ -160,7 +163,8 @@ def test_fix38_e2e_blackout_hours_filled():
 
 
 def test_fix38_e2e_whiteout_hours_filled():
-    """(e) Whiteout end-to-end: same guarantee as Blackout."""
+    """(e) Whiteout end-to-end: same guarantee as Blackout
+    (Fix 63: no top-up — validation-passing signals only)."""
     text, lines, per_hour = _run_bw_e2e("WHITEOUT")
     assert lines, text[:500]
     for hour in ("00", "01", "02"):
@@ -178,7 +182,11 @@ def test_fix38_otc_unchanged():
     annotation, validation-first ranking, Fix 30 with the
     validation floor (N=9 -> 60%), and the top-up. The OLD
     pipeline comparison (no validation at all) lives in
-    test_fix_61's N<6 test."""
+    test_fix_61's N<6 test. Fix 63 (the owner, 2026-12-02):
+    the per-hour top-up is OFF in all four modes, so the
+    recomputed pipeline here is the Fix 63 one —
+    cross_asset_filter(min_per_hour=0), no _top_up_bw_hours
+    call — and the handler must match it exactly."""
     db, tmp = _tmp_db()
     assets = [f"AST{i:02d}_otc" for i in range(10)]
     for ai, asset in enumerate(assets):
@@ -207,14 +215,13 @@ def test_fix38_otc_unchanged():
             n_days=len(sel_dates)))
     annotate_validation(all_signals, val_stats)
     kept = cross_asset_filter(all_signals, min_win_rate=0.92,
-                              apply_gap=True, min_per_hour=3,
+                              apply_gap=True, min_per_hour=0,
                               floor_win_rate=0.72)
     kept, _rem, dropped = handlers._filter_win_rate(
         kept, 0.92, None, False, stats_by_asset=None,
         val_floor=validation_floor(len(DATES_9)),
         return_dropped=True)
-    kept = handlers._top_up_bw_hours(kept, dropped, 0.72,
-                                     min_per_hour=3)
+    # Fix 63: NO top-up — the dropped candidates stay dropped.
     expected = {(s["asset"].upper().replace("_OTC", "-OTC"), s["hhmm"])
                 for s in kept}
     got = {(a, h) for a, h, _ in _signal_lines(text)}

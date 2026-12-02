@@ -206,10 +206,14 @@ def _parse_code_lines(text):
     return out
 
 
-def _old_flow_otc(db, assets, dates, start, end, min_wr=0.80):
+def _old_flow_otc(db, assets, dates, start, end, min_wr=0.80,
+                  min_per_hour=3):
     """The PRE-Fix-61 flow, replicated with the current helpers:
     full-window stats, no validation anywhere. Used as the OLD
-    side of every comparison (the handler path is NEW)."""
+    side of every comparison (the handler path is NEW).
+    min_per_hour defaults to 3 (the true pre-Fix-63 OLD
+    behaviour); pass 0 to mirror the Fix 63 handler, which
+    runs the old path with no per-hour top-up."""
     full_stats = db.get_minute_stats(assets, dates, start, end)
     sigs = []
     for a in assets:
@@ -217,7 +221,8 @@ def _old_flow_otc(db, assets, dates, start, end, min_wr=0.80):
             full_stats.get(a, {}), a, start, end, min_win_rate=0.60,
             apply_gap=False, n_days=len(dates)))
     kept = cross_asset_filter(sigs, min_win_rate=min_wr, apply_gap=True,
-                              min_per_hour=3, floor_win_rate=0.60)
+                              min_per_hour=min_per_hour,
+                              floor_win_rate=0.60)
     kept, _ = _filter_win_rate(kept, min_wr)
     return kept
 
@@ -343,7 +348,11 @@ def test_fix61_small_n_old_behaviour():
         text = asyncio.run(
             handlers._compute_futures_text(ctx, "00:00", "01:59"))
         new_set = {(a, h, d) for a, h, d in _parse_code_lines(text)}
-        old_kept = _old_flow_otc(db, assets, dates, "00:00", "01:59")
+        # Fix 63: the handler runs min_per_hour=0 at every N, so
+        # the comparison flow mirrors that (no validation below
+        # 6 days AND no per-hour top-up).
+        old_kept = _old_flow_otc(db, assets, dates, "00:00", "01:59",
+                                 min_per_hour=0)
         old_set = {(handlers.display_asset(s["asset"]), s["hhmm"],
                     s["direction"]) for s in old_kept}
         assert new_set == old_set, (new_set ^ old_set)
@@ -406,8 +415,10 @@ def _score(signals, held_out):
 def test_fix61_backtest_old_vs_new():
     """f) BACKTEST (the proof): the same seeded 30 days + one
     held-out day, OLD method vs NEW method side by side.
-    NEW must beat OLD on realised accuracy AND keep 3-6/hour
-    (min 2-3/hour, max 6/hour) in every hour."""
+    NEW must beat OLD on realised accuracy. Fix 63 (the owner,
+    2026-12-02): NEW hours VARY (no per-hour top-up) with max
+    6/hour; OLD keeps 3-6/hour in every hour (its flow still
+    top-ups)."""
     dates = _history_dates(30)
     db, tmp = _tmp_db()
     assets = ["AAA_otc", "BBB_otc", "CCC_otc", "DDD_otc",
@@ -432,8 +443,11 @@ def test_fix61_backtest_old_vs_new():
     new_per_hour = Counter(hhmm[:2] for _a, hhmm, _d in new_sigs)
     old_per_hour = Counter(hhmm[:2] for _a, hhmm, _d in old_sigs)
     for h in [f"{i:02d}" for i in range(8)]:
-        assert 3 <= new_per_hour[h] <= 6, (h, dict(new_per_hour))
+        # Fix 63: NEW hours vary (no top-up), max 6/hour.
+        assert new_per_hour[h] <= 6, (h, dict(new_per_hour))
         assert 3 <= old_per_hour[h] <= 6, (h, dict(old_per_hour))
+    assert len({new_per_hour[f"{i:02d}"] for i in range(8)}) > 1, \
+        dict(new_per_hour)
     nw, nl, _ns = _score(new_sigs, held_out)
     ow, ol, _os = _score(old_sigs, held_out)
     new_acc = nw / (nw + nl)
@@ -455,7 +469,8 @@ def test_fix61_backtest_old_vs_new():
     print(f"PASS Fix 61f) BACKTEST ({dt:.1f}s): OLD {ow}/{ow + ol} = "
           f"{old_acc:.1%} realised, {len(old_sigs)} signals; NEW "
           f"{nw}/{nw + nl} = {new_acc:.1%} realised, "
-          f"{len(new_sigs)} signals; both 3-6/hour every hour; "
+          f"{len(new_sigs)} signals; OLD 3-6/hour every hour, NEW "
+          f"hours vary {dict(sorted(new_per_hour.items()))}; "
           f"LUCKY gone from NEW, present in OLD")
 
 
