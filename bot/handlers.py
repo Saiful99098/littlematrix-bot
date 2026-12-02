@@ -49,6 +49,7 @@ from .filters import (
 from .premium_emoji import BUTTON_ICONS, pe, restore_premium_emojis
 from .signal_engine import (
     ai_next_signal,
+    annotate_validation,
     available_signal_dates,
     candle_direction,
     cross_asset_filter,
@@ -67,7 +68,9 @@ from .signal_engine import (
     MIN_GAP_MINUTES,
     normalize_candle,
     rsi,
+    split_validation_dates,
     trend_direction,
+    validation_floor,
 )
 from .text_tools import convert_timezone, format_signal_list
 
@@ -2891,7 +2894,8 @@ async def _send_futures_chunks(editor, chat_id, context, texts, first_markup):
 
 def _filter_win_rate(signals, min_wr, days_data_by_asset=None,
                      is_bw=False, stats_by_asset=None,
-                     return_dropped=False):
+                     return_dropped=False, val_floor=None,
+                     val_stats_by_asset=None):
     """Fix 30 — Backtest Lab (filter) win% check on FS candidate signals.
 
     Keeps only signals whose win rate over the SELECTED days is >=
@@ -2900,6 +2904,18 @@ def _filter_win_rate(signals, min_wr, days_data_by_asset=None,
     distribution is preserved and only sub-threshold signals are
     removed — sparse-hour fills below the typed % are dropped too
     (the owner accepts fewer signals for higher accuracy).
+
+    Fix 61 (the owner, 2026-12-02) — split-window validation:
+    pass `val_floor` (with `_val_wr` annotated on the signals by
+    signal_engine.annotate_validation) and a signal must ALSO have
+    validation win rate >= val_floor. The validation check reads
+    the annotated `_val_wr` (OTC/Real: the validation win rate of
+    the signal minute; BW: the validation TRUE win% of the T
+    minute — both set by annotate_validation); a signal without
+    `_val_wr` is treated as neutral (validation = selection win
+    rate). `val_stats_by_asset` is accepted for call-site
+    symmetry but the annotated value is authoritative. When
+    val_floor is None the behaviour is exactly the old one.
 
     OTC / Real Market: the engine's already-computed win_rate IS
     the Filter's win% — the majority vote over the selected days
@@ -2937,12 +2953,20 @@ def _filter_win_rate(signals, min_wr, days_data_by_asset=None,
     path uses it for the minimum-per-hour top-up
     (_top_up_bw_hours); all other callers keep the 2-tuple."""
     if not is_bw or (not days_data_by_asset and stats_by_asset is None):
-        kept = [s for s in signals if s.get("win_rate", 0.0) >= min_wr]
+        # Fix 61: the validation check rides on the annotated
+        # `_val_wr` (missing -> neutral, validation = selection).
+        def _passes(s):
+            if s.get("win_rate", 0.0) < min_wr:
+                return False
+            if val_floor is not None:
+                return s.get("_val_wr", s.get("win_rate", 0.0)) >= val_floor
+            return True
+        kept = [s for s in signals if _passes(s)]
         if not return_dropped:
             return kept, len(signals) - len(kept)
         dropped = []
         for s in signals:
-            if s.get("win_rate", 0.0) < min_wr:
+            if not _passes(s):
                 s["_true_wr"] = s.get("win_rate", 0.0)
                 dropped.append(s)
         return kept, len(dropped), dropped
@@ -2963,7 +2987,13 @@ def _filter_win_rate(signals, min_wr, days_data_by_asset=None,
                 s["_true_wr"] = wins / votes
             else:
                 s["_true_wr"] = 0.0
-            if votes and wins / votes >= min_wr:
+            # Fix 61: validation TRUE win% (annotated `_val_wr`
+            # from the validation window's stats); missing means
+            # neutral (validation = selection true win%).
+            val_wr = s.get("_val_wr", s["_true_wr"])
+            sel_ok = bool(votes and wins / votes >= min_wr)
+            val_ok = val_floor is None or val_wr >= val_floor
+            if sel_ok and val_ok:
                 kept.append(s)
             else:
                 dropped.append(s)
@@ -3021,7 +3051,15 @@ def _top_up_bw_hours(kept, dropped, floor_wr, min_per_hour=3,
     An hour is topped up to min_per_hour or until no candidate
     above the floor remains in it. OTC / Real Market never call
     this (Fix 30 drop, no re-fill, unchanged). Returns the
-    combined list sorted by (hhmm, asset), like cross_asset_filter."""
+    combined list sorted by (hhmm, asset), like cross_asset_filter.
+
+    Fix 61 (the owner, 2026-12-02): the same helper now tops up
+    ALL FOUR modes after the validation drop, in TWO tiers —
+    (A) dropped candidates whose validation win rate is >= 60%,
+    best-validation-first, then (B) the rest, best selection
+    win% first (the old rule). Without validation no dropped
+    signal carries `_val_wr`, so tier A is empty and tier B is
+    exactly the old behaviour."""
     if not dropped or min_per_hour <= 0:
         return list(kept)
     kept_minutes = [hhmm_to_minutes(s["hhmm"]) for s in kept]
@@ -3035,12 +3073,26 @@ def _top_up_bw_hours(kept, dropped, floor_wr, min_per_hour=3,
         per_2h[seg] = per_2h.get(seg, 0) + 1
     # Candidates above the floor, best true win% first (then
     # strength, then time — the same ranking as the round-robin).
+    # Fix 61: two tiers — (A) validation >= 60%, best-validation
+    # first, then (B) the rest by selection win% (the old rule).
+    # `_true_wr` is the selection win% here (set by
+    # _filter_win_rate for every dropped signal, BW or not).
     pool = [s for s in dropped if s.get("_true_wr", 0.0) >= floor_wr]
-    pool.sort(key=lambda s: (-s.get("_true_wr", 0.0),
-                             -s.get("strength", 0.0),
-                             s["hhmm"], s["asset"]))
+
+    def _sel_wr(s):
+        return s.get("_true_wr", s.get("win_rate", 0.0))
+
+    tier_a_ids = {id(s) for s in pool
+                  if s.get("_val_wr") is not None and s["_val_wr"] >= 0.60}
+    tier_a = [s for s in pool if id(s) in tier_a_ids]
+    tier_a.sort(key=lambda s: (-s["_val_wr"], -_sel_wr(s),
+                               -s.get("strength", 0.0),
+                               s["hhmm"], s["asset"]))
+    tier_b = [s for s in pool if id(s) not in tier_a_ids]
+    tier_b.sort(key=lambda s: (-_sel_wr(s), -s.get("strength", 0.0),
+                               s["hhmm"], s["asset"]))
     by_hour = {}
-    for s in pool:
+    for s in tier_a + tier_b:
         by_hour.setdefault(s["hhmm"][:2], []).append(s)
     added = []
     for hour in sorted(by_hour):
@@ -3082,6 +3134,20 @@ def _top_up_bw_hours(kept, dropped, floor_wr, min_per_hour=3,
 # is on the db-mode compute only (the heavy path); live/sample
 # mode is untouched.
 _FS_SEMAPHORE = asyncio.Semaphore(2)
+
+
+def _relax_single_asset_validation(kept, dropped):
+    """Fix 61: single-asset validation relax. There is no
+    per-hour structure on the single-asset path, so the relax is
+    global: strict first; if the strict result is EMPTY, keep
+    the dropped candidates with validation >= 60%; if that is
+    empty too, keep the whole (unvalidated) dropped list — the
+    single-asset path never returns empty while candidates
+    exist. A non-empty strict result is returned untouched."""
+    if kept or not dropped:
+        return kept
+    relaxed = [s for s in dropped if s.get("_val_wr", 0.0) >= 0.60]
+    return relaxed or list(dropped)
 
 
 def _compute_futures_text_db_in_thread(user_data, start, end,
@@ -3228,11 +3294,34 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
         # Fix 33: ONE SQL aggregation for every asset+date (no raw
         # candles cross into Python at all) instead of Fix 28's
         # one batched raw-candle load.
-        all_stats = db.get_minute_stats(db_assets, dates, start, end)
+        # Fix 61: split-window validation (N >= 6 days only) —
+        # selection = older days, validation = most recent days.
+        # ONE SQL query for BOTH windows
+        # (get_minute_stats_split: conditional aggregation — the
+        # validation adds ~zero extra query cost, same rows scanned
+        # once; the 10-15 s generation budget). The engines still
+        # never see a raw candle. With < 6 dates there is no split
+        # and the old single-aggregation path runs exactly as before.
+        sel_dates, val_dates = split_validation_dates(dates)
+        validation_on = bool(val_dates)
+        val_floor = (validation_floor(len(dates))
+                     if validation_on else None)
+        if validation_on:
+            sel_stats, val_stats = db.get_minute_stats_split(
+                db_assets, sel_dates, val_dates, start, end)
+            all_stats = sel_stats
+        else:
+            all_stats = db.get_minute_stats(db_assets, dates, start, end)
+            val_stats = None
         all_signals = []
         for a in db_assets:
-            all_signals.extend(_gen(a, dates, floor_wr,
+            all_signals.extend(_gen(a, sel_dates if validation_on else dates,
+                                    floor_wr,
                                     stats=all_stats.get(a, {})))
+        if validation_on:
+            # Fix 61: annotate the validation win rate before the
+            # round-robin, so the ranking is validation-first.
+            annotate_validation(all_signals, val_stats)
         if not all_signals:
             return (f"{pe('cross')} No signals found after the filter.\n"
                     "Try another window, or wait for the next collection run.")
@@ -3253,10 +3342,22 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
         # floor), so every hour gets at least 2-3 signals while
         # candidates exist. OTC / Real Market keep the Fix 30
         # drop with no re-fill.
+        # Fix 61: validation is enforced here too (selection >=
+        # typed% AND validation >= val_floor). Sparse hours are
+        # then topped up in ALL FOUR modes from the dropped
+        # candidates — validation >= 60% first, then the old
+        # rule — so no hour is left empty while candidates exist.
         if is_bw:
             kept, _removed, _dropped = _filter_win_rate(
                 kept, min_wr, None, is_bw, stats_by_asset=all_stats,
+                val_floor=val_floor, val_stats_by_asset=val_stats,
                 return_dropped=True)
+            kept = _top_up_bw_hours(kept, _dropped, floor_wr,
+                                    min_per_hour=3)
+        elif validation_on:
+            kept, _removed, _dropped = _filter_win_rate(
+                kept, min_wr, None, is_bw, stats_by_asset=None,
+                val_floor=val_floor, return_dropped=True)
             kept = _top_up_bw_hours(kept, _dropped, floor_wr,
                                     min_per_hour=3)
         else:
@@ -3280,12 +3381,34 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
     # (no raw candles into Python); the BW win% recomputation reads
     # the same aggregated stats. The diagnostics path below still
     # loads raw candles (only when 0 signals — unchanged).
-    single_stats = db.get_minute_stats([asset], dates, start, end)
-    single_stats = single_stats.get(asset, {})
-    signals = _gen(asset, dates, stats=single_stats)
-    signals, _removed = _filter_win_rate(
-        signals, min_wr, None, is_bw,
-        stats_by_asset={asset: single_stats} if is_bw else None)
+    # Fix 61: split-window validation (N >= 6 days only) — the
+    # same split as the multi-asset path, ONE SQL query for both
+    # windows (get_minute_stats_split, conditional aggregation).
+    # There is no per-hour structure on the single-asset path, so
+    # the relax is global: strict first; if empty, validation
+    # >= 60%; if still empty, the old (unvalidated) list.
+    sel_dates, val_dates = split_validation_dates(dates)
+    validation_on = bool(val_dates)
+    if validation_on:
+        val_floor = validation_floor(len(dates))
+        sel_stats, val_stats = db.get_minute_stats_split(
+            [asset], sel_dates, val_dates, start, end)
+        sel_stats = sel_stats.get(asset, {})
+        val_stats = val_stats.get(asset, {})
+        signals = _gen(asset, sel_dates, stats=sel_stats)
+        annotate_validation(signals, {asset: val_stats})
+        signals, _removed, dropped = _filter_win_rate(
+            signals, min_wr, None, is_bw,
+            stats_by_asset={asset: sel_stats} if is_bw else None,
+            val_floor=val_floor, return_dropped=True)
+        signals = _relax_single_asset_validation(signals, dropped)
+    else:
+        single_stats = db.get_minute_stats([asset], dates, start, end)
+        single_stats = single_stats.get(asset, {})
+        signals = _gen(asset, dates, stats=single_stats)
+        signals, _removed = _filter_win_rate(
+            signals, min_wr, None, is_bw,
+            stats_by_asset={asset: single_stats} if is_bw else None)
     lines = [f"<code>{ln}</code>" for ln in
              format_signals_list(signals, show_direction=not is_bw)]
     if not lines:

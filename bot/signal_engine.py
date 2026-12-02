@@ -709,7 +709,13 @@ def cross_asset_filter(all_signals, max_per_hour=6, max_total=12,
     floor = (min_win_rate if floor_win_rate is None
              else min(floor_win_rate, min_win_rate))
     pool = [s for s in all_signals if s.get("win_rate", 0.0) >= floor]
-    pool.sort(key=lambda s: (-s.get("win_rate", 0.0),
+    # Fix 61: rank validation-first when validation ran — `_val_wr`
+    # (the recent-window win rate) before the selection win rate,
+    # then strength. Signals without `_val_wr` (no validation:
+    # < 6 days, live/sample 1-day data, Auto Live) fall back to
+    # win_rate as the first key, so the order is exactly as before.
+    pool.sort(key=lambda s: (-s.get("_val_wr", s.get("win_rate", 0.0)),
+                             -s.get("win_rate", 0.0),
                              -s.get("strength", 0.0),
                              s["hhmm"], s["asset"]))
     kept = []
@@ -1046,6 +1052,113 @@ def generate_prev_minute_signals_from_stats(stats, asset, start="00:00",
 
     signals = _apply_strength_cascade(signals)
     return _annotate_strength(signals)
+
+
+# ---- Fix 61: split-window validation (the owner, 2026-12-02) ----
+# Why: the bot ranked slots by the RAW historical win rate over the
+# whole window, so some picked slots were just lucky (winner's
+# curse) and regressed the next day — e.g. BRL 10 days at 80%
+# realised 55.0% on 2026-12-01. Validation splits the selected
+# days into a SELECTION window (older days: pick the signals) and
+# a VALIDATION window (most recent days: prove the pick still
+# holds). A slot must pass BOTH. Ranking is validation-first.
+# The per-hour floor is preserved: validation is applied strictly
+# first, then sparse hours are topped up step by step (see
+# handlers._top_up_bw_hours) — validation floor 60%, then the old
+# rule. Nothing else changes: the majority vote, the strength
+# cascade, the 7-min gap, the per-hour caps and the Fix 24
+# round-robin all work on the SELECTION win rate as before.
+# Validation needs >= 6 days; fewer days keep the old behaviour
+# exactly (there is nothing meaningful to split).
+
+
+def split_validation_days(n_days):
+    """(selection_days, validation_days) for N selected days.
+
+    validation = the most recent max(3, round(N/3)) days,
+    selection = the rest. N < 6 -> (N, 0): no validation.
+    Agreed table (the owner, 2026-12-02): 6->3+3, 10->7+3,
+    12->8+4, 15->10+5, 16->11+5, 20->13+7, 22->15+7, 30->20+10."""
+    if n_days < 6:
+        return n_days, 0
+    val = max(3, round(n_days / 3))
+    return n_days - val, val
+
+
+# Fix 61 refinement (the owner, 2026-12-02): the validation
+# floor, per selected-days N. Each N has its own entry.
+VALIDATION_FLOOR_PCT = {
+    6: 60, 7: 60, 8: 60, 9: 60, 10: 60, 11: 60, 12: 60, 13: 60,
+    14: 65, 15: 65, 16: 65, 17: 65, 18: 65, 19: 65,
+    20: 70, 21: 70, 22: 70, 23: 70, 24: 70, 25: 70, 26: 70,
+    27: 70, 28: 70, 29: 70, 30: 70,
+}
+
+
+def validation_floor(n_days):
+    """Validation floor (as a fraction) for N selected days.
+
+    Fix 61 refinement (the owner, 2026-12-02): an explicit
+    per-day table — N = 1-5: NO validation (None), N = 6-13:
+    60%, N = 14-19: 65%, N = 20-30: 70%. N > 30 (not offered
+    by the picker) uses the 20-30 band (70%).
+
+    Rationale: the floor follows the validation window size —
+    val 3-4 days -> 60%, val 5-6 -> 65%, val 7-10 -> 70% — so
+    the minimum-wins requirement rises with the evidence: val 3
+    needs >= 2 wins, val 5 needs >= 4, val 7 needs >= 5, val 10
+    needs >= 7. (The bands line up exactly because
+    validation_days = max(3, round(N/3)): N 6-13 gives val 3-4,
+    N 14-19 gives val 5-6, N 20-30 gives val 7-10.)"""
+    if n_days < 6:
+        return None
+    pct = VALIDATION_FLOOR_PCT.get(n_days, 70)
+    return pct / 100.0
+
+
+def split_validation_dates(dates):
+    """(selection_dates, validation_dates) from completed dates
+    (oldest first, as recent_completed_dates() returns them).
+    Validation = the most recent validation_days; selection = the
+    older days. Fewer than 6 dates -> (dates, []): no validation."""
+    dates = sorted(dates)
+    sel_n, val_n = split_validation_days(len(dates))
+    if val_n == 0:
+        return dates, []
+    return dates[:sel_n], dates[sel_n:]
+
+
+def win_rate_from_stats(st, direction):
+    """(win_rate, votes) for one minute's aggregated stats in one
+    direction: wins = calls (CALL) or puts (PUT), votes = all
+    non-DOJI days (DOJI excluded, exactly like majority_vote).
+    (None, 0) when there are no voting days."""
+    if not st:
+        return None, 0
+    calls, puts = st.get("calls", 0), st.get("puts", 0)
+    votes = calls + puts
+    if votes == 0:
+        return None, 0
+    wins = calls if direction == "CALL" else puts
+    return wins / votes, votes
+
+
+def annotate_validation(signals, val_stats_by_asset):
+    """Fix 61: set `_val_wr` (validation-window win rate) on each
+    signal dict, from the validation window's get_minute_stats()
+    aggregation. OTC/Real: the validation win rate of the signal's
+    own minute in its direction. Blackout/Whiteout: the TRUE win%
+    of the T minute in the signal direction (the same definition
+    as Fix 41's dict win_rate, but over the validation window) —
+    the signal's hhmm IS its T minute in both cases. No voting
+    days in the validation window -> `_val_wr` = the selection
+    win rate (neutral: no recent evidence against the signal).
+    Returns the same list (mutated in place)."""
+    for s in signals:
+        st = (val_stats_by_asset or {}).get(s["asset"], {}).get(s["hhmm"])
+        wr, _votes = win_rate_from_stats(st, s["direction"])
+        s["_val_wr"] = s.get("win_rate", 0.0) if wr is None else wr
+    return signals
 
 
 def generate_futures_signals_from_db_stats(db, asset, dates, start="00:00",

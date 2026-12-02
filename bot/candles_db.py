@@ -76,6 +76,19 @@ CREATE TABLE IF NOT EXISTS candles (
     UNIQUE(asset, ts)
 );
 CREATE INDEX IF NOT EXISTS idx_candles_asset_ts ON candles (asset, ts);
+-- Fix 61 perf (the owner, 2026-12-02 — hard 10-15 s generation
+-- budget): has_date() / recent_completed_dates() probe a ts-only
+-- range (SELECT 1 ... WHERE ts >= ? AND ts < ? LIMIT 1), which
+-- the (asset, ts) index CANNOT serve — ts is its second column,
+-- so every probe full-scanned ~3.7M rows (0.35 s each; 31 probes
+-- = ~11 s of every FS generation, measured 90 assets x 30 days).
+-- This ts-only index makes each probe ~1 ms (as Fix 43's
+-- docstring promised). One-time build on the deploy that
+-- introduces it (~7 s on 3.9M rows SQLite; ~10-30 s on Render
+-- Postgres — the bot's startup init waits, writes block briefly,
+-- no errors). Storage ~190 MB SQLite / ~80 MB Postgres for 4M
+-- rows; insert cost negligible (~130k rows/day).
+CREATE INDEX IF NOT EXISTS idx_candles_ts ON candles (ts);
 """
 
 SCHEMA_STATE = """
@@ -192,6 +205,27 @@ def _candle_from_row(ts, o, h, low, c):
         dhaka = f"{y:04d}-{mo:02d}-{d:02d} {dh:02d}:{mi:02d}:{s:02d}"
     return {"time": epoch, "datetime": dhaka, "H": h, "L": low,
             "O": o, "C": c}
+
+
+def _dates_are_consecutive(dates):
+    """True when the sorted unique date strings form one
+    consecutive run (no gaps). Used by the Fix 61 perf fast
+    path: with consecutive dates the ts range [start of the
+    first date, end of the last date) already bounds exactly
+    those dates, so the per-row Dhaka-date evaluation in the
+    WHERE clause is redundant and can be skipped."""
+    ds = sorted(set(dates))
+    if len(ds) <= 1:
+        return True
+    try:
+        cur = _date.fromisoformat(ds[0])
+    except ValueError:
+        return False
+    for s in ds[1:]:
+        cur = cur + timedelta(days=1)
+        if s != cur.isoformat():
+            return False
+    return True
 
 
 class CandleDB:
@@ -468,6 +502,24 @@ class CandleDB:
         placeholders_d = ",".join("?" * len(dates))
         start_utc, _ = dhaka_date_range_utc(dates[0])
         _, end_utc = dhaka_date_range_utc(dates[-1])
+        # Fix 61 perf (the owner, 2026-12-02 — hard 10-15 s
+        # generation budget): the aggregation scans ~4M rows for
+        # ALL x 30 days, and every per-row function call costs.
+        # Two filters are provably redundant and are skipped:
+        # (1) with consecutive dates the ts range already bounds
+        # exactly those dates, so the per-row date(ts, ...) call
+        # in the WHERE clause adds nothing; (2) with the full-day
+        # window (00:00-23:59) the hhmm BETWEEN is always true
+        # (a minute of day is always in 00:00-23:59), so the
+        # per-row strftime/to_char call adds nothing. Both are
+        # exact — no row changes, only function calls removed.
+        # Non-consecutive dates / partial windows keep the
+        # filters (params below follow the same conditions).
+        date_filter = "" if _dates_are_consecutive(dates) else \
+            f"AND {ddate} IN ({placeholders_d}) "
+        full_day = (start == "00:00" and end == "23:59")
+        hhmm_filter = "" if full_day else \
+            f"AND {hhmm} BETWEEN ? AND ? "
         grouped = (
             "SELECT asset, "
             f"{hhmm} AS hhmm, "
@@ -478,8 +530,8 @@ class CandleDB:
             "FROM candles "
             f"WHERE asset IN ({placeholders_a}) "
             "AND ts >= ? AND ts < ? "
-            f"AND {ddate} IN ({placeholders_d}) "
-            f"AND {hhmm} BETWEEN ? AND ? "
+            f"{date_filter}"
+            f"{hhmm_filter}"
             f"GROUP BY asset, {hhmm}"
         )
         sql = (
@@ -494,7 +546,8 @@ class CandleDB:
         )
         cur = self._execute(
             sql, (*assets, utc_iso(start_utc), utc_iso(end_utc),
-                  *dates, start, end))
+                  *([] if date_filter == "" else dates),
+                  *([] if full_day else (start, end))))
         for (asset, hh, calls, puts, ro, rh, rl, rc,
              vo, vh, vl, vc) in cur.fetchall():
             rep = ({"open": float(ro), "high": float(rh),
@@ -506,6 +559,160 @@ class CandleDB:
             out[asset][hh] = {"calls": int(calls), "puts": int(puts),
                               "rep": rep, "rep_voting": rep_voting}
         return out
+
+    def get_minute_stats_split(self, assets, sel_dates, val_dates,
+                               start="00:00", end="23:59"):
+        """Per-(asset, HH:MM) vote counts for BOTH Fix 61 windows
+        in ONE SQL query (the owner, 2026-12-02 — hard 10-15 s
+        generation budget: the validation must NOT double the
+        aggregation cost).
+
+        Returns (sel_stats, val_stats), each in the exact
+        get_minute_stats() shape {asset: {hhmm: {"calls", "puts",
+        "rep", "rep_voting"}}}. The single GROUP BY scans the
+        union date range once; conditional aggregation splits the
+        counts — plain union SUMs minus the validation-window
+        SUMs (CASE WHEN ts >= the validation start) = the
+        selection counts, exact because every row is either
+        before or after the one UTC boundary — so the validation
+        adds ~zero extra query cost over the old one-window
+        query: same rows scanned once, same GROUP BY, two extra
+        SUM columns (measured: the naive 6-aggregate form cost
+        2.92 s vs 2.28 s for the old query at 30 assets x 30
+        days; this derived form costs 2.71 s). (The boundary is
+        a UTC timestamp, not a per-row Dhaka-date evaluation:
+        date(ts, '+6 hours') is a function call, and six CASEs
+        evaluating it made the first version of this query ~65%
+        SLOWER than the old one — measured 30 assets x 30 days,
+        6.50 s vs 3.95 s. The ts comparison is a cheap text
+        comparison on the indexed column.) The representative candles ("rep" /
+        "rep_voting") are fetched ONLY for the selection window
+        (two indexed joins, exactly like get_minute_stats); the
+        validation side carries counts only — rep/rep_voting are
+        None there BY DESIGN, because its only consumer,
+        signal_engine.annotate_validation, reads calls/puts and
+        never touches a representative candle. A minute present
+        in only one window gets 0 counts + None reps in the other.
+
+        Correct by construction: the counts equal two separate
+        get_minute_stats() calls (one per window) — asserted in
+        tests/test_fix_61.py. sel_dates must be the older days,
+        val_dates the most recent ones (split_validation_dates
+        order); the union range is sel_dates[0]..val_dates[-1].
+        Empty sel/val lists return ({}, {})-shaped empties (the
+        caller only calls this when validation is on, so both are
+        non-empty in practice)."""
+        assets = [normalize_asset_name(a) for a in assets]
+        sel_dates = sorted(set(sel_dates))
+        val_dates = sorted(set(val_dates))
+        out_sel = {a: {} for a in assets}
+        out_val = {a: {} for a in assets}
+        if not assets or not sel_dates or not val_dates:
+            return out_sel, out_val
+        if self.backend == "postgres":
+            hhmm = "to_char(ts + INTERVAL '6 hours', 'HH24:MI')"
+        else:
+            hhmm = "strftime('%H:%M', ts, '+6 hours')"
+        all_dates = sorted(set(sel_dates) | set(val_dates))
+        # The split MUST partition one consecutive date range
+        # (split_validation_dates guarantees this: selection =
+        # the older days, validation = the most recent days, no
+        # gaps in the list). The CASEs below use a single UTC
+        # timestamp boundary instead of re-evaluating the Dhaka
+        # date per row — date(ts, '+6 hours') is a function call,
+        # and six CASEs x one call each made the single query
+        # ~65% SLOWER than the old one (measured 30 assets x 30
+        # days: 6.50 s vs 3.95 s). The ts comparison is a cheap
+        # text comparison on the indexed column. Fail loud if a
+        # future caller passes a non-consecutive split.
+        _d0 = _date.fromisoformat(all_dates[0])
+        _expect = [(_d0 + timedelta(days=i)).isoformat()
+                   for i in range(len(all_dates))]
+        if _expect != all_dates:
+            raise ValueError(
+                "get_minute_stats_split needs consecutive dates, "
+                f"got {all_dates}")
+        if max(sel_dates) >= min(val_dates):
+            raise ValueError(
+                "get_minute_stats_split needs selection older than "
+                f"validation, got sel={sel_dates} val={val_dates}")
+        placeholders_a = ",".join("?" * len(assets))
+        start_utc, _ = dhaka_date_range_utc(all_dates[0])
+        _, end_utc = dhaka_date_range_utc(all_dates[-1])
+        val_start_utc, _ = dhaka_date_range_utc(val_dates[0])
+        val_start = utc_iso(val_start_utc)
+        # Fix 61 perf: the union dates are consecutive by
+        # construction (validated above), so the ts range already
+        # bounds exactly those dates — the per-row date(ts, ...)
+        # call in the WHERE clause is redundant and skipped.
+        # With the full-day window the hhmm BETWEEN is always
+        # true and its per-row strftime/to_char call is skipped
+        # too. Both exact — see get_minute_stats.
+        # Aggregate shape (measured 30 assets x 30 days): the
+        # naive 6-aggregate form (sel/val SUMs + 2 MAXs) cost
+        # 2.92 s vs 2.28 s for the old 4-aggregate query — each
+        # extra aggregate costs ~0.2 s here, ~0.6 s at 90
+        # assets. So the selection counts are DERIVED, not
+        # aggregated: union SUMs (plain, no CASE) minus the
+        # validation SUMs (conditional) = selection — exact,
+        # because every row is either before or after the
+        # boundary (2.71 s vs 2.92 s for the naive form).
+        full_day = (start == "00:00" and end == "23:59")
+        hhmm_filter = "" if full_day else \
+            f"AND {hhmm} BETWEEN ? AND ? "
+        grouped = (
+            "SELECT asset, "
+            f"{hhmm} AS hhmm, "
+            "SUM(close > open) AS calls_union, "
+            "SUM(close < open) AS puts_union, "
+            "SUM(CASE WHEN ts >= ? AND close > open THEN 1 ELSE 0 END) "
+            "AS calls_val, "
+            "SUM(CASE WHEN ts >= ? AND close < open THEN 1 ELSE 0 END) "
+            "AS puts_val, "
+            "MAX(CASE WHEN ts < ? THEN ts END) AS max_ts_sel, "
+            "MAX(CASE WHEN ts < ? AND close <> open THEN ts END) "
+            "AS max_ts_voting_sel "
+            "FROM candles "
+            f"WHERE asset IN ({placeholders_a}) "
+            "AND ts >= ? AND ts < ? "
+            f"{hhmm_filter}"
+            f"GROUP BY asset, {hhmm}"
+        )
+        sql = (
+            "SELECT g.asset, g.hhmm, "
+            "g.calls_union, g.puts_union, g.calls_val, g.puts_val, "
+            "r.open, r.high, r.low, r.close, "
+            "rv.open, rv.high, rv.low, rv.close "
+            "FROM (" + grouped + ") g "
+            "LEFT JOIN candles r ON r.asset = g.asset "
+            "AND r.ts = g.max_ts_sel "
+            "LEFT JOIN candles rv ON rv.asset = g.asset "
+            "AND rv.ts = g.max_ts_voting_sel "
+            "ORDER BY g.asset, g.hhmm"
+        )
+        cur = self._execute(
+            sql, (val_start, val_start, val_start, val_start,
+                  *assets, utc_iso(start_utc), utc_iso(end_utc),
+                  *([] if full_day else (start, end))))
+        for (asset, hh, c_union, p_union, c_val, p_val,
+             ro, rh, rl, rc, vo, vh, vl, vc) in cur.fetchall():
+            rep = ({"open": float(ro), "high": float(rh),
+                    "low": float(rl), "close": float(rc)}
+                   if ro is not None else None)
+            rep_voting = ({"open": float(vo), "high": float(vh),
+                           "low": float(vl), "close": float(vc)}
+                          if vo is not None else None)
+            # Selection counts are derived (union minus
+            # validation) — exact, see the grouped query above.
+            out_sel[asset][hh] = {"calls": int(c_union) - int(c_val),
+                                  "puts": int(p_union) - int(p_val),
+                                  "rep": rep, "rep_voting": rep_voting}
+            # Validation side: counts only (rep/rep_voting None
+            # by design — see the docstring).
+            out_val[asset][hh] = {"calls": int(c_val),
+                                  "puts": int(p_val),
+                                  "rep": None, "rep_voting": None}
+        return out_sel, out_val
 
     def get_recent_candles(self, asset, n, date_str=None):
         """Last `n` candles for one asset, ascending by time, or [].

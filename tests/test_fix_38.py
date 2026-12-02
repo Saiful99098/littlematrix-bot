@@ -169,9 +169,16 @@ def test_fix38_e2e_whiteout_hours_filled():
 
 
 def test_fix38_otc_unchanged():
-    """(d) OTC mode is unchanged: the top-up never runs there, so
-    a sparse OTC hour stays sparse (the Fix 30-dropped OTC
-    signals are NOT restored)."""
+    """(d) OTC mode: the top-up never ran there before Fix 61
+    (Fix 30 drop, no re-fill), so a sparse OTC hour stayed
+    sparse. Fix 61 (the owner, 2026-12-02) extends validation
+    + the two-tier top-up to ALL FOUR modes when N >= 6, so
+    the expected pipeline here is the NEW one — generation
+    from the SELECTION stats (9 days -> 6+3), validation
+    annotation, validation-first ranking, Fix 30 with the
+    validation floor (N=9 -> 60%), and the top-up. The OLD
+    pipeline comparison (no validation at all) lives in
+    test_fix_61's N<6 test."""
     db, tmp = _tmp_db()
     assets = [f"AST{i:02d}_otc" for i in range(10)]
     for ai, asset in enumerate(assets):
@@ -182,18 +189,32 @@ def test_fix38_otc_unchanged():
                  "fs_mode": "OTC FS", "fs_pct": 92}
     text = handlers._compute_futures_text_db_sync(
         user_data, "00:00", "23:00", db)
-    # Independent pipeline WITHOUT the top-up (cross filter + Fix 30).
-    from bot.signal_engine import generate_futures_signals_from_stats
-    all_stats = db.get_minute_stats(assets, DATES_9, "00:00", "23:00")
+    # Independent pipeline: the Fix 61 pipeline (selection
+    # stats + validation + two-tier top-up).
+    from bot.signal_engine import (  # noqa: E402
+        annotate_validation, generate_futures_signals_from_stats,
+        split_validation_dates, validation_floor)
+    sel_dates, val_dates = split_validation_dates(DATES_9)
+    sel_stats = db.get_minute_stats(assets, sel_dates,
+                                    "00:00", "23:00")
+    val_stats = db.get_minute_stats(assets, val_dates,
+                                    "00:00", "23:00")
     all_signals = []
     for a in assets:
         all_signals.extend(generate_futures_signals_from_stats(
-            all_stats.get(a, {}), a, "00:00", "23:00",
-            min_win_rate=0.72, apply_gap=False, n_days=9))
+            sel_stats.get(a, {}), a, "00:00", "23:00",
+            min_win_rate=0.72, apply_gap=False,
+            n_days=len(sel_dates)))
+    annotate_validation(all_signals, val_stats)
     kept = cross_asset_filter(all_signals, min_win_rate=0.92,
                               apply_gap=True, min_per_hour=3,
                               floor_win_rate=0.72)
-    kept, _rem = handlers._filter_win_rate(kept, 0.92)
+    kept, _rem, dropped = handlers._filter_win_rate(
+        kept, 0.92, None, False, stats_by_asset=None,
+        val_floor=validation_floor(len(DATES_9)),
+        return_dropped=True)
+    kept = handlers._top_up_bw_hours(kept, dropped, 0.72,
+                                     min_per_hour=3)
     expected = {(s["asset"].upper().replace("_OTC", "-OTC"), s["hhmm"])
                 for s in kept}
     got = {(a, h) for a, h, _ in _signal_lines(text)}
