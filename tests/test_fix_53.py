@@ -309,9 +309,11 @@ def test_fix53_auto_backfill_fills_only_missing_days():
 
 def test_fix53_backtest_picker_offers_30_days():
     """Backtest Lab days picker: 1-5 on row 1, 6-10 on row 2,
-    15/20/25/30 on row 3, Back on row 4. Tapping 15/20/25/30
-    stores it and asks for the win-% (the handler already
-    accepted any N; the filter has no day cap)."""
+    11-15 on row 3, 16-20 on row 4, 21-25 on row 5, 26-30 on
+    row 6, Back on row 7. Tapping 13/27 stores it and asks for
+    the win-% (the handler already accepted any N; the filter
+    has no day cap). Fix 59: every day 1-30 has its own button
+    now (the old 15/20/25/30 row is gone)."""
     db, tmp = _tmp_db()
     restore = _setup(db)
     restore_users = _setup_users()
@@ -331,10 +333,20 @@ def test_fix53_backtest_picker_offers_30_days():
         assert rows[1] == ["backtest_days_6", "backtest_days_7",
                            "backtest_days_8", "backtest_days_9",
                            "backtest_days_10"], rows
-        assert rows[2] == ["backtest_days_15", "backtest_days_20",
-                           "backtest_days_25", "backtest_days_30"], rows
-        assert rows[3] == ["menu_main"], rows
-        for n in (15, 20, 25, 30):
+        assert rows[2] == ["backtest_days_11", "backtest_days_12",
+                           "backtest_days_13", "backtest_days_14",
+                           "backtest_days_15"], rows
+        assert rows[3] == ["backtest_days_16", "backtest_days_17",
+                           "backtest_days_18", "backtest_days_19",
+                           "backtest_days_20"], rows
+        assert rows[4] == ["backtest_days_21", "backtest_days_22",
+                           "backtest_days_23", "backtest_days_24",
+                           "backtest_days_25"], rows
+        assert rows[5] == ["backtest_days_26", "backtest_days_27",
+                           "backtest_days_28", "backtest_days_29",
+                           "backtest_days_30"], rows
+        assert rows[6] == ["menu_main"], rows
+        for n in (13, 27):
             ctx2 = FakeContext()
             ctx2.user_data.update(
                 {"backtest_lines": [{"asset": "BTCUSD-OTC",
@@ -351,8 +363,8 @@ def test_fix53_backtest_picker_offers_30_days():
         restore_users()
         restore()
     print("PASS Fix 53f) Backtest Lab picker offers 1-30 days "
-          "(rows 1-5, 6-10, 15/20/25/30); tapping 15/20/25/30 "
-          "stores it")
+          "(rows 1-5, 6-10, 11-15, 16-20, 21-25, 26-30); tapping "
+          "13/27 stores it")
 
 
 def main():

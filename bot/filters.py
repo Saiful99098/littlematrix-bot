@@ -345,6 +345,40 @@ def progress_bar(pct):
     return "█" * filled + "░" * (10 - filled) + f" {pct:.0f}%"
 
 
+def format_filter_body(kept):
+    """The kept lines in exactly the input's format, plain text.
+    Fix 37: a kept line is shown exactly as it was pasted — a line
+    without a direction shows none and no mode marker
+    ("BTCUSD-OTC,10:02 M1"), a line pasted WITH a direction keeps
+    it ("BTCUSD-OTC,09:02 M1 CALL"). Empty result: one plain line.
+    Fix 59: the caller wraps this body in a monospace block; the
+    summary lives OUTSIDE it (see format_filter_summary)."""
+    if kept:
+        lines = []
+        for s in kept:
+            ln = f"{s['asset']},{s['hhmm']} M1"
+            if s.get("direction"):
+                ln += f" {s['direction']}"
+            lines.append(ln)
+        return "\n".join(lines)
+    return "No signals passed the filter."
+
+
+def format_filter_summary(stats, days, pct, mode="OTC"):
+    """The 'Filtered: X/Y kept (...)' summary line, plain text.
+    Fix 59: the handler renders this line OUTSIDE the monospace
+    block with a premium emoji — a <tg-emoji> tag does not render
+    inside <code>. The summary still names the mode for
+    Blackout/Whiteout, so the mode is not lost."""
+    mode = (mode or "OTC").upper()
+    if mode in ("BLACKOUT", "WHITEOUT"):
+        scope = f"{mode.title()}, {days} days, win >= {pct}%"
+    else:
+        scope = f"{days} days, win >= {pct}%"
+    return (f"Filtered: {stats['kept']}/{stats['total']} kept "
+            f"({scope})")
+
+
 def format_filter_result(kept, stats, days, pct, mode="OTC"):
     """The kept lines in exactly the input's format, plus a summary.
     The kept lines are returned as plain text (the caller wraps them
@@ -354,21 +388,5 @@ def format_filter_result(kept, stats, days, pct, mode="OTC"):
     ("BTCUSD-OTC,10:02 M1"), a line pasted WITH a direction keeps
     it ("BTCUSD-OTC,09:02 M1 CALL"). The summary still names the
     mode for Blackout/Whiteout, so the mode is not lost."""
-    mode = (mode or "OTC").upper()
-    if kept:
-        lines = []
-        for s in kept:
-            ln = f"{s['asset']},{s['hhmm']} M1"
-            if s.get("direction"):
-                ln += f" {s['direction']}"
-            lines.append(ln)
-        body = "\n".join(lines)
-    else:
-        body = "No signals passed the filter."
-    if mode in ("BLACKOUT", "WHITEOUT"):
-        scope = f"{mode.title()}, {days} days, win >= {pct}%"
-    else:
-        scope = f"{days} days, win >= {pct}%"
-    summary = (f"\n\nFiltered: {stats['kept']}/{stats['total']} kept "
-               f"({scope})")
-    return body + summary
+    return (format_filter_body(kept) + "\n\n"
+            + format_filter_summary(stats, days, pct, mode))

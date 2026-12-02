@@ -41,7 +41,8 @@ from .checker import (build_lookup, check_signals, dot_date,
                       parse_signal_line, split_message)
 from .filters import (
     filter_one_line,
-    format_filter_result,
+    format_filter_body,
+    format_filter_summary,
     parse_line,
     progress_bar,
 )
@@ -1603,25 +1604,45 @@ async def _show_fs_asset_picker(query, context, mode):
         reply_markup=kb, parse_mode="HTML")
 
 
+def _days_keyboard(prefix):
+    """Day picker rows: EVERY day 1-30 as its own button, five per
+    row, Back on the last row (Fix 59 — the old 15/20/25/30 row
+    skipped 11-14, 16-19, 21-24, 26-29). `prefix` is the callback
+    prefix, e.g. 'fs_days' or 'backtest_days'. Both handlers
+    already accept any int N, so no handler change is needed."""
+    rows = []
+    for start in range(1, 31, 5):
+        rows.append([
+            _btn(f"{d} Day" if d == 1 else f"{d} Days",
+                 f"{prefix}_{d}", icon="days")
+            for d in range(start, min(start + 5, 31))])
+    rows.append([_btn("Back", "menu_main", icon="back")])
+    return rows
+
+
+def _compose_backtest_result(header, kept, stats, days, pct, mode):
+    """Fix 59: the Backtest Lab result message. The pasted header
+    (if any) sits at the top verbatim (Fix 37 — HTML-escaped, plain
+    text, outside the code block); the kept lines stay verbatim
+    inside a monospace block; the Filtered summary sits OUTSIDE
+    the code block with a premium emoji — a <tg-emoji> tag does
+    not render inside <code>. Empty result (0 kept) gets the
+    warning emoji instead of the check."""
+    body = format_filter_body(kept)
+    summary = format_filter_summary(stats, days, pct, mode)
+    icon = "check" if kept else "warning"
+    summary_html = f"{pe(icon)} {summary}"
+    if header:
+        return (f"{html.escape(header)}\n\n"
+                f"<code>{body}</code>\n\n{summary_html}")
+    return f"<code>{body}</code>\n\n{summary_html}"
+
+
 async def _show_futures_days_question(query, context):
     """Days question — shown after the asset selection (Next)."""
     context.user_data["flow"] = "futures_days"
     if config.DATA_MODE == "db":
-        kb = [[_btn("1 Day", "fs_days_1", icon="days"),
-               _btn("2 Days", "fs_days_2", icon="days"),
-               _btn("3 Days", "fs_days_3", icon="days"),
-               _btn("4 Days", "fs_days_4", icon="days"),
-               _btn("5 Days", "fs_days_5", icon="days")],
-              [_btn("6 Days", "fs_days_6", icon="days"),
-               _btn("7 Days", "fs_days_7", icon="days"),
-               _btn("8 Days", "fs_days_8", icon="days"),
-               _btn("9 Days", "fs_days_9", icon="days"),
-               _btn("10 Days", "fs_days_10", icon="days")],
-              [_btn("15 Days", "fs_days_15", icon="days"),
-               _btn("20 Days", "fs_days_20", icon="days"),
-               _btn("25 Days", "fs_days_25", icon="days"),
-               _btn("30 Days", "fs_days_30", icon="days")],
-              [_btn("Back", "menu_main", icon="back")]]
+        kb = _days_keyboard("fs_days")
         await query.edit_message_text(
             f"{pe('diamond')} How many days of history should shape the signals? {pe('chart')}\n"
             "The database holds up to the last 30 full days (00:00-23:59 each day). "
@@ -4525,21 +4546,9 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["backtest_lines"] = lines
         context.user_data["backtest_header"] = header
         context.user_data["flow"] = "backtest_days"
-        kb = [[_btn("1 Day", "backtest_days_1", icon="days"),
-               _btn("2 Days", "backtest_days_2", icon="days"),
-               _btn("3 Days", "backtest_days_3", icon="days"),
-               _btn("4 Days", "backtest_days_4", icon="days"),
-               _btn("5 Days", "backtest_days_5", icon="days")],
-              [_btn("6 Days", "backtest_days_6", icon="days"),
-               _btn("7 Days", "backtest_days_7", icon="days"),
-               _btn("8 Days", "backtest_days_8", icon="days"),
-               _btn("9 Days", "backtest_days_9", icon="days"),
-               _btn("10 Days", "backtest_days_10", icon="days")],
-              [_btn("15 Days", "backtest_days_15", icon="days"),
-               _btn("20 Days", "backtest_days_20", icon="days"),
-               _btn("25 Days", "backtest_days_25", icon="days"),
-               _btn("30 Days", "backtest_days_30", icon="days")],
-              [_btn("Back", "menu_main", icon="back")]]
+        # Fix 59: every day 1-30 as its own button (was 1-10 +
+        # 15/20/25/30 — the in-between days had no button).
+        kb = _days_keyboard("backtest_days")
         await update.message.reply_text(
             f"{pe('chart')}{pe('diamond')} Backtest Lab — {len(lines)} line(s) {pe('search')}\n\n"
             "How many days of history should I analyse for each line?",
@@ -4605,19 +4614,17 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         stats = {"total": len(lines), "kept": len(kept),
                  "dropped": len(lines) - len(kept), "no_data": no_data,
                  "details": details}
-        body = format_filter_result(kept, stats, days, pct, mode)
         # Fix 37: no "Backtest Lab Results" title — the pasted
         # header (if any) sits at the top verbatim, then the kept
         # lines in exactly their pasted format, then the summary.
         # With no header the result starts directly with the
         # signal lines. The header is HTML-escaped (it is pasted
         # plain text, outside the code block, like the FS header).
-        header = context.user_data.get("backtest_header", "")
-        if header:
-            full = (f"{html.escape(header)}\n\n"
-                    f"<code>{body}</code>")
-        else:
-            full = f"<code>{body}</code>"
+        # Fix 59: the summary sits OUTSIDE the code block with a
+        # premium emoji (see _compose_backtest_result).
+        full = _compose_backtest_result(
+            context.user_data.get("backtest_header", ""), kept, stats,
+            days, pct, mode)
         parts = split_message(full)
         await working.edit_text(parts[0], reply_markup=back_keyboard(),
                                 parse_mode="HTML")

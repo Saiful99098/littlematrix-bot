@@ -60,10 +60,12 @@ from bot.collector import (  # noqa: E402
 
 
 def test_fix52_picker_offers_30_days():
-    """Db-mode picker: 1-5 on row 1, 6-10 on row 2, 15/20/25/30
-    on row 3, Back on row 4; text says 'last 30 full days'.
-    Tapping 15 / 25 / 30 stores the count and moves on to the
-    win-% prompt (same as the old 1-10 taps)."""
+    """Db-mode picker: 1-5 on row 1, 6-10 on row 2, 11-15 on row 3,
+    16-20 on row 4, 21-25 on row 5, 26-30 on row 6, Back on row 7;
+    text says 'last 30 full days'. Tapping 13 / 27 stores the
+    count and moves on to the win-% prompt (same as the old
+    1-10 taps). Fix 59: every day 1-30 has its own button now
+    (the old 15/20/25/30 row is gone)."""
     db, tmp = _tmp_db()
     restore = _setup(db)
     restore_users = _setup_users()
@@ -72,16 +74,19 @@ def test_fix52_picker_offers_30_days():
         q = FakeQuery("menu_futures")
         asyncio.run(handlers._show_futures_days_question(q, ctx))
         by_cb = {b.callback_data: b for b in _last_buttons(q)}
-        for n in list(range(1, 11)) + [15, 20, 25, 30]:
+        for n in range(1, 31):
             assert f"fs_days_{n}" in by_cb, by_cb
         rows = [[b.callback_data for b in row]
                 for row in q.markups[-1].inline_keyboard]
         assert rows[0] == [f"fs_days_{n}" for n in (1, 2, 3, 4, 5)], rows
         assert rows[1] == [f"fs_days_{n}" for n in (6, 7, 8, 9, 10)], rows
-        assert rows[2] == [f"fs_days_{n}" for n in (15, 20, 25, 30)], rows
-        assert rows[3] == ["menu_main"], rows
+        assert rows[2] == [f"fs_days_{n}" for n in (11, 12, 13, 14, 15)], rows
+        assert rows[3] == [f"fs_days_{n}" for n in (16, 17, 18, 19, 20)], rows
+        assert rows[4] == [f"fs_days_{n}" for n in (21, 22, 23, 24, 25)], rows
+        assert rows[5] == [f"fs_days_{n}" for n in (26, 27, 28, 29, 30)], rows
+        assert rows[6] == ["menu_main"], rows
         assert "last 30 full days" in q.texts[-1], q.texts[-1]
-        for n in (15, 25, 30):
+        for n in (13, 27):
             asyncio.run(handlers._show_futures_days_question(q, ctx))
             _drive(ctx, q, f"fs_days_{n}")
             assert ctx.user_data["fs_days"] == n, ctx.user_data
@@ -91,7 +96,7 @@ def test_fix52_picker_offers_30_days():
         restore_users()
         restore()
     print("PASS Fix 52a) picker offers 1-30 days (rows 1-5, 6-10, "
-          "15/20/25/30); tapping 15/25/30 stores it")
+          "11-15, 16-20, 21-25, 26-30); tapping 13/27 stores it")
 
 
 def test_fix52_backfill_dates_30():

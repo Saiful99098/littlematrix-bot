@@ -170,10 +170,21 @@ def test_fix29_intro_and_days_picker():
         assert rows[1] == ["backtest_days_6", "backtest_days_7",
                            "backtest_days_8", "backtest_days_9",
                            "backtest_days_10"], rows
-        # Fix 53: 15/20/25/30 row, Back moves to row 4.
-        assert rows[2] == ["backtest_days_15", "backtest_days_20",
-                           "backtest_days_25", "backtest_days_30"], rows
-        assert rows[3] == ["menu_main"], rows
+        # Fix 59: every day 1-30 has its own button (rows of 5),
+        # Back moves to row 7.
+        assert rows[2] == ["backtest_days_11", "backtest_days_12",
+                           "backtest_days_13", "backtest_days_14",
+                           "backtest_days_15"], rows
+        assert rows[3] == ["backtest_days_16", "backtest_days_17",
+                           "backtest_days_18", "backtest_days_19",
+                           "backtest_days_20"], rows
+        assert rows[4] == ["backtest_days_21", "backtest_days_22",
+                           "backtest_days_23", "backtest_days_24",
+                           "backtest_days_25"], rows
+        assert rows[5] == ["backtest_days_26", "backtest_days_27",
+                           "backtest_days_28", "backtest_days_29",
+                           "backtest_days_30"], rows
+        assert rows[6] == ["menu_main"], rows
         labels = [b.text for row in kb.inline_keyboard for b in row]
         assert labels[:10] == ["1 Day", "2 Days", "3 Days", "4 Days",
                                "5 Days", "6 Days", "7 Days", "8 Days",
