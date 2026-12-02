@@ -46,7 +46,7 @@ from .filters import (
     parse_line,
     progress_bar,
 )
-from .premium_emoji import BUTTON_ICONS, pe
+from .premium_emoji import BUTTON_ICONS, pe, restore_premium_emojis
 from .signal_engine import (
     ai_next_signal,
     available_signal_dates,
@@ -1627,13 +1627,19 @@ def _compose_backtest_result(header, kept, stats, days, pct, mode):
     inside a monospace block; the Filtered summary sits OUTSIDE
     the code block with a premium emoji — a <tg-emoji> tag does
     not render inside <code>. Empty result (0 kept) gets the
-    warning emoji instead of the check."""
+    warning emoji instead of the check.
+    Fix 60: the pasted header's Unicode emojis are restored to
+    premium tags (Telegram's copy turned them into fallback
+    chars). The conversion runs AFTER html.escape so the tags
+    survive as HTML; the header is already OUTSIDE <code> and
+    the message is sent with parse_mode HTML, so the tags render.
+    Kept lines are untouched (Fix 37)."""
     body = format_filter_body(kept)
     summary = format_filter_summary(stats, days, pct, mode)
     icon = "check" if kept else "warning"
     summary_html = f"{pe(icon)} {summary}"
     if header:
-        return (f"{html.escape(header)}\n\n"
+        return (f"{restore_premium_emojis(html.escape(header))}\n\n"
                 f"<code>{body}</code>\n\n{summary_html}")
     return f"<code>{body}</code>\n\n{summary_html}"
 

@@ -49,6 +49,8 @@ Rules:
 """
 from __future__ import annotations
 
+import re
+
 # name -> (custom_emoji_id, fallback_char)
 PREMIUM_EMOJI = {
     "fire": ("6264785189394717307", "🔥"),
@@ -104,6 +106,54 @@ def pe(name):
     """
     emoji_id, fallback = PREMIUM_EMOJI[name]
     return f'<tg-emoji emoji-id="{emoji_id}">{fallback}</tg-emoji>'
+
+
+# Fix 60 — restore premium emojis in a pasted Backtest Lab header.
+# Telegram's copy turns a custom emoji into its Unicode fallback
+# char, so a pasted FS header carries plain 💎⚡🔥... The bot
+# echoes the pasted header verbatim (Fix 37), so the header
+# showed plain Unicode while only the bot-generated summary
+# (Fix 59) showed premium. Map the known fallback chars back to
+# their pe() tags. Only the 10 keys the FS header uses
+# (_futures_template_head in handlers.py, plus 'check'): emojis
+# with no premium match (🇧🇩 🤪 ➕ 👇 🖥 ...) are left exactly as
+# pasted. Input must be plain text (no tags) — the fallback char
+# inside an already-inserted tag would match too.
+_PASTED_HEADER_EMOJI_KEYS = (
+    "diamond", "lightning", "fire", "sparkle", "star",
+    "hourglass", "warning", "red", "next", "check",
+)
+_VS16 = "\ufe0f"
+
+
+def _restore_pattern():
+    """Regex matching any known fallback char, with or without
+    the U+FE0F variation selector; longest forms first so e.g.
+    '⚡️' matches as one unit, not '⚡' plus a stray selector.
+    Returns (compiled pattern, variant -> key map)."""
+    variants = {}
+    for key in _PASTED_HEADER_EMOJI_KEYS:
+        fb = PREMIUM_EMOJI[key][1]
+        for form in {fb, fb + _VS16, fb.rstrip(_VS16)}:
+            variants.setdefault(form, key)
+    alts = sorted(variants, key=len, reverse=True)
+    return (re.compile("|".join(re.escape(v) for v in alts)),
+            variants)
+
+
+_RESTORE_RE, _RESTORE_KEY = _restore_pattern()
+
+
+def restore_premium_emojis(text):
+    """Replace known Unicode fallback chars with their pe()
+    premium-emoji tags. re.sub never rescans its own replacement
+    text, so a tag inserted for one char cannot be re-matched
+    through the fallback char inside it. Anything not in the
+    10-key map passes through byte-identical."""
+    if not text:
+        return text
+    return _RESTORE_RE.sub(lambda m: pe(_RESTORE_KEY[m.group(0)]),
+                           text)
 
 
 # ---------------------------------------------------------------------------
