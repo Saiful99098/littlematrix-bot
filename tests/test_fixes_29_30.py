@@ -287,8 +287,11 @@ def test_fix30_end_to_end_otc_multi():
     """OTC FS, SELECT ALL, typed 90%, 4 days, window 09:00-09:59.
     The cross-asset filter keeps the 0.75 signal as a sparse-hour
     fill (hour 09 has only 2 primary signals); Fix 30 removes
-    exactly that 1 signal. Kept: 09:02 CALL + 09:22 PUT only,
-    and every kept line's Filter win% is >= 90%."""
+    exactly that 1 signal per asset. Kept: 09:02 CALL + 09:22
+    PUT for BOTH assets, and every kept line's Filter win% is
+    >= 90%. (Fix 64: the old 7-min gap used to drop the second
+    asset's same-minute signal — different assets at the same
+    minute are independent trades now, so both are kept.)"""
     db, tmp = _tmp_db()
     _seed_otc_days(db)
     restore = _setup(db)
@@ -300,15 +303,17 @@ def test_fix30_end_to_end_otc_multi():
         lines = _signal_lines(text)
         assert "BTCUSD-OTC,09:02 M1 CALL" in lines, lines
         assert "BTCUSD-OTC,09:22 M1 PUT" in lines, lines
+        assert "ETHUSD-OTC,09:02 M1 CALL" in lines, lines
+        assert "ETHUSD-OTC,09:22 M1 PUT" in lines, lines
         assert "BTCUSD-OTC,09:12 M1 CALL" not in lines, lines
         assert "ETHUSD-OTC,09:12 M1 CALL" not in lines, lines
-        # The sparse fill was removed, not re-filled: exactly the
-        # two 100% signals remain (one per 7-min slot per minute).
-        assert len(lines) == 2, lines
+        # The sparse fills were removed, not re-filled: exactly
+        # the four 100% signals remain (two per asset).
+        assert len(lines) == 4, lines
         for line in lines:
             assert _filter_win_pct(db, line) >= 0.90, line
         print(f"PASS Fix 30) OTC FS multi: kept {len(lines)}, "
-              f"removed 1 (the 75% sparse fill); every kept line "
+              f"removed 2 (the 75% sparse fills); every kept line "
               f"win% >= 90%")
     finally:
         restore()

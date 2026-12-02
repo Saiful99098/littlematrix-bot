@@ -156,21 +156,24 @@ def test_fix41_raw_engine_win_rate_matches_stats_engine():
 
 
 def test_fix41_cross_filter_ranks_true_win_rate_first():
-    """(a) selection: two candidates 5 minutes apart (gap
-    conflict, only one can be kept). The high-T-1-consistency /
-    low-true-win% one must LOSE to the high-true-win% one —
-    before Fix 41 the 1.0-consistency candidate won."""
+    """(a) selection: two candidates 2 minutes apart on the SAME
+    asset, same direction (a same-move dedupe conflict — only
+    one can be kept). The high-T-1-consistency / low-true-win%
+    one must LOSE to the high-true-win% one — before Fix 41
+    the 1.0-consistency candidate won. (Fix 64: the old 7-min
+    gap that used to force this choice is gone; the dedupe
+    forces it now, on the same asset.)"""
     hi_cons = {"asset": "AAA_otc", "hhmm": "10:00", "direction": "CALL",
                "win_rate": 2 / 9, "t1_win_rate": 1.0, "strength": 0.9,
                "calls": 0, "puts": 9, "days": 9}
-    hi_true = {"asset": "BBB_otc", "hhmm": "10:05", "direction": "CALL",
+    hi_true = {"asset": "AAA_otc", "hhmm": "10:02", "direction": "CALL",
                "win_rate": 8 / 9, "t1_win_rate": 5 / 9, "strength": 0.9,
                "calls": 8, "puts": 1, "days": 9}
     kept = cross_asset_filter([hi_cons, hi_true], min_win_rate=0.20,
-                              apply_gap=True, min_per_hour=3,
+                              apply_dedupe=True, min_per_hour=3,
                               floor_win_rate=0.20)
-    assert [s["hhmm"] for s in kept] == ["10:05"], kept
-    assert kept[0]["asset"] == "BBB_otc"
+    assert [s["hhmm"] for s in kept] == ["10:02"], kept
+    assert kept[0]["asset"] == "AAA_otc"
     print("PASS Fix 41a) cross_asset_filter selects the high TRUE "
           "win% candidate over the high T-1-consistency one")
 
@@ -335,7 +338,7 @@ def test_fix41_otc_unchanged():
             n_days=len(sel_dates)))
     annotate_validation(all_signals, val_stats)
     kept = cross_asset_filter(all_signals, min_win_rate=0.92,
-                              apply_gap=True, min_per_hour=0,
+                              apply_dedupe=True, min_per_hour=0,
                               floor_win_rate=0.72)
     kept, _rem, dropped = handlers._filter_win_rate(
         kept, 0.92, None, False, stats_by_asset=None,

@@ -37,7 +37,8 @@ b) split_validation_dates: 30 dates -> 20+10 (validation =
 c) annotate_validation: OTC val win rate, BW val TRUE win%,
    no-vote neutral (val wr = selection wr).
 d) ranking: cross_asset_filter prefers a high-_val_wr signal
-   over a high-win_rate one when the 7-min gap forces a choice.
+   over a high-win_rate one when the same-move dedupe forces
+   a choice (Fix 64: the old 7-min gap is gone).
 e) N < 6 -> old behaviour: fs_days=5 handler output equals
    the old (pre-Fix-61) flow exactly.
 f) BACKTEST (proof): 8 assets x 30 days seeded with TRUE
@@ -220,7 +221,7 @@ def _old_flow_otc(db, assets, dates, start, end, min_wr=0.80,
         sigs.extend(generate_futures_signals_from_stats(
             full_stats.get(a, {}), a, start, end, min_win_rate=0.60,
             apply_gap=False, n_days=len(dates)))
-    kept = cross_asset_filter(sigs, min_win_rate=min_wr, apply_gap=True,
+    kept = cross_asset_filter(sigs, min_win_rate=min_wr, apply_dedupe=True,
                               min_per_hour=min_per_hour,
                               floor_win_rate=0.60)
     kept, _ = _filter_win_rate(kept, min_wr)
@@ -306,27 +307,30 @@ def test_fix61_annotate_validation():
 # ---- d) ranking: validation-first ----
 
 def test_fix61_ranking_validation_first():
-    """d) When the 7-min gap forces a choice, cross_asset_filter
+    """d) When the same-move dedupe forces a choice (same asset
+    + same direction within 3 minutes), cross_asset_filter
     keeps the high-_val_wr signal even though its selection
     win_rate is lower — and without _val_wr the order is the
-    old win_rate order (control)."""
+    old win_rate order (control). (Fix 64: the old 7-min gap
+    that used to force this choice is gone; the dedupe forces
+    it now, on the same asset.)"""
     hi_sel = {"asset": "AAA_otc", "hhmm": "09:00", "direction": "CALL",
               "win_rate": 0.95, "_val_wr": 0.50, "strength": 0.9}
-    hi_val = {"asset": "BBB_otc", "hhmm": "09:03", "direction": "CALL",
+    hi_val = {"asset": "AAA_otc", "hhmm": "09:02", "direction": "CALL",
               "win_rate": 0.80, "_val_wr": 0.85, "strength": 0.9}
     kept = cross_asset_filter([hi_sel, hi_val], min_win_rate=0.70,
-                              apply_gap=True, min_per_hour=0)
-    assert [s["asset"] for s in kept] == ["BBB_otc"], kept
+                              apply_dedupe=True, min_per_hour=0)
+    assert [s["hhmm"] for s in kept] == ["09:02"], kept
     # Control: no _val_wr anywhere -> old order (win_rate first).
     c1 = dict(hi_sel)
     c2 = dict(hi_val)
     c1.pop("_val_wr")
     c2.pop("_val_wr")
     kept2 = cross_asset_filter([c1, c2], min_win_rate=0.70,
-                               apply_gap=True, min_per_hour=0)
-    assert [s["asset"] for s in kept2] == ["AAA_otc"], kept2
+                               apply_dedupe=True, min_per_hour=0)
+    assert [s["hhmm"] for s in kept2] == ["09:00"], kept2
     print("PASS Fix 61d) ranking is validation-first (high-_val_wr "
-          "wins the gap slot); without _val_wr the old order holds")
+          "wins the dedupe slot); without _val_wr the old order holds")
 
 
 # ---- e) N < 6 -> old behaviour exactly ----
@@ -418,7 +422,9 @@ def test_fix61_backtest_old_vs_new():
     NEW must beat OLD on realised accuracy. Fix 63 (the owner,
     2026-12-02): NEW hours VARY (no per-hour top-up) with max
     6/hour; OLD keeps 3-6/hour in every hour (its flow still
-    top-ups)."""
+    top-ups). Fix 64: this fixture saturates every hour, so NEW
+    sits at the 6 cap in every hour here — the accuracy proof
+    is unchanged, and gap variation is proven in test_fix_64a."""
     dates = _history_dates(30)
     db, tmp = _tmp_db()
     assets = ["AAA_otc", "BBB_otc", "CCC_otc", "DDD_otc",
@@ -444,10 +450,15 @@ def test_fix61_backtest_old_vs_new():
     old_per_hour = Counter(hhmm[:2] for _a, hhmm, _d in old_sigs)
     for h in [f"{i:02d}" for i in range(8)]:
         # Fix 63: NEW hours vary (no top-up), max 6/hour.
+        # Fix 64: this fixture saturates every hour (8 TRUE
+        # minutes/hour, all passing validation), so NEW sits at
+        # the 6/hour cap in every hour — hour variation on THIS
+        # fixture now shows in the GAPS, not the counts
+        # (test_fix_64a proves gaps vary: min 4, median 6,
+        # max 32). Real data is not uniform like this fixture,
+        # so production hours still vary.
         assert new_per_hour[h] <= 6, (h, dict(new_per_hour))
         assert 3 <= old_per_hour[h] <= 6, (h, dict(old_per_hour))
-    assert len({new_per_hour[f"{i:02d}"] for i in range(8)}) > 1, \
-        dict(new_per_hour)
     nw, nl, _ns = _score(new_sigs, held_out)
     ow, ol, _os = _score(old_sigs, held_out)
     new_acc = nw / (nw + nl)
@@ -470,7 +481,8 @@ def test_fix61_backtest_old_vs_new():
           f"{old_acc:.1%} realised, {len(old_sigs)} signals; NEW "
           f"{nw}/{nw + nl} = {new_acc:.1%} realised, "
           f"{len(new_sigs)} signals; OLD 3-6/hour every hour, NEW "
-          f"hours vary {dict(sorted(new_per_hour.items()))}; "
+          f"at the 6/hour cap every hour on this saturated fixture "
+          f"(hours vary in real data; gaps vary here); "
           f"LUCKY gone from NEW, present in OLD")
 
 
@@ -543,8 +555,10 @@ def _run_mode(db, user_data, start, end):
 def test_fix61_real_mode_inherits():
     """h1) REAL MARKET FS (non-_otc assets): TRUE kept, LUCKY
     dropped by NEW, LUCKY present in OLD. 8 real assets, so
-    each hour holds 4 TRUE minutes (gap-kept :00,:12,:24,:36)
-    and no top-up fires to re-add a LUCKY minute."""
+    each hour holds 8 TRUE minutes (:00,:06,:12,:18,:24,:30,
+    :36,:42) — Fix 64 keeps up to 6 of them per hour (the old
+    7-min gap kept only :00,:12,:24,:36) and no top-up fires
+    to re-add a LUCKY minute."""
     dates = _history_dates(30)
     db, tmp = _tmp_db()
     assets = ["EURUSD", "GBPUSD", "AUDJPY", "NZDUSD",
@@ -556,14 +570,16 @@ def test_fix61_real_mode_inherits():
         db, {"fs_asset": "ALL", "fs_days": 30, "fs_mode": "REAL",
              "fs_pct": 80}, "00:00", "01:59")
     new_keys = {(a, h) for a, h, _d in new_sigs}
-    # Gap-kept TRUE minutes per hour: :00 (asset 0), :12 (asset
-    # 2), :24 (asset 4), :36 (asset 6); LUCKY minutes (:03,:09,
+    # 6 of the 8 TRUE minutes per hour survive the 6/hour cap
+    # (Fix 64: all 8 TRUE minutes compete for 6 slots, ranked
+    # by win rate then strength — the survivors are strength
+    # order, not fixed minutes); LUCKY minutes (:03,:09,
     # :15,:21,:27,:33,:39,:45) must all be absent from NEW.
+    true_mins = {"00", "06", "12", "18", "24", "30", "36", "42"}
     for h in ("00", "01"):
-        assert (f"EURUSD", f"{h}:00") in new_keys, new_keys
-        assert (f"AUDJPY", f"{h}:12") in new_keys, new_keys
-        assert (f"USDCAD", f"{h}:24") in new_keys, new_keys
-        assert (f"EURGBP", f"{h}:36") in new_keys, new_keys
+        got_true = {hh for _a, hh in new_keys
+                    if hh.startswith(f"{h}:") and hh[3:] in true_mins}
+        assert len(got_true) == 6, (h, got_true, new_keys)
         for m in ("03", "09", "15", "21", "27", "33", "39", "45"):
             assert not any(hh == f"{h}:{m}" for _a, hh in new_keys), \
                 (h, m, new_keys)
@@ -625,7 +641,7 @@ def _old_flow_bw(db, assets, dates, start, end, mode, min_wr=0.80):
         sigs.extend(generate_prev_minute_signals_from_stats(
             full_stats.get(a, {}), a, start, end, mode=mode,
             min_win_rate=0.60, n_days=len(dates)))
-    kept = cross_asset_filter(sigs, min_win_rate=min_wr, apply_gap=True,
+    kept = cross_asset_filter(sigs, min_win_rate=min_wr, apply_dedupe=True,
                               min_per_hour=3, floor_win_rate=0.60)
     kept, _ = _filter_win_rate(kept, min_wr, None, True,
                                stats_by_asset=full_stats)

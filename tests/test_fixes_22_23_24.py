@@ -54,10 +54,20 @@ def _per_hour(kept):
     return out
 
 
-def _min_gap_ok(kept, gap=7):
-    mins = sorted(int(s["hhmm"][:2]) * 60 + int(s["hhmm"][3:])
-                  for s in kept)
-    return all(b - a >= gap for a, b in zip(mins, mins[1:]))
+def _mins(hhmm):
+    return int(hhmm[:2]) * 60 + int(hhmm[3:])
+
+
+def _no_same_move_dup(kept, window=3):
+    """Fix 64: no kept pair is the same move — same asset +
+    same direction within `window` minutes."""
+    for i, a in enumerate(kept):
+        for b in kept[i + 1:]:
+            if (a["asset"] == b["asset"]
+                    and a.get("direction") == b.get("direction")
+                    and abs(_mins(a["hhmm"]) - _mins(b["hhmm"])) <= window):
+                return False
+    return True
 
 
 # ---- Fix 22: full FS list, no "+N more" ----
@@ -264,14 +274,14 @@ def test_fix24_round_robin_every_hour():
         sig.append(_sig("B_otc", f"10:{m:02d}", 0.95, 0.5))
     for m in range(0, 60, 20):
         sig.append(_sig("C_otc", f"11:{m:02d}", 0.95, 0.5))
-    kept = cross_asset_filter(sig, min_win_rate=0.80, apply_gap=True,
+    kept = cross_asset_filter(sig, min_win_rate=0.80, apply_dedupe=True,
                               min_per_hour=3, floor_win_rate=0.60)
     per_hour = _per_hour(kept)
     assert per_hour.get("09", 0) >= 3, per_hour
     assert per_hour.get("10", 0) == 3, per_hour
     assert per_hour.get("11", 0) == 3, per_hour
     assert per_hour.get("09", 0) <= 6, per_hour
-    assert _min_gap_ok(kept), kept
+    assert _no_same_move_dup(kept), kept
     print(f"PASS Fix 24) round-robin: per-hour {per_hour} — every "
           "hour gets 2-3 first, none empty, max 6/hour")
 
@@ -286,7 +296,7 @@ def test_fix24_sparse_hour_fills_lower_pct():
            _sig("C_otc", "10:05", 0.95, 0.5),
            _sig("C_otc", "10:20", 0.95, 0.5),
            _sig("C_otc", "10:35", 0.95, 0.5)]
-    kept = cross_asset_filter(sig, min_win_rate=0.80, apply_gap=True,
+    kept = cross_asset_filter(sig, min_win_rate=0.80, apply_dedupe=True,
                               min_per_hour=3, floor_win_rate=0.60)
     h09 = sorted((s["hhmm"], s["win_rate"]) for s in kept
                  if s["hhmm"].startswith("09"))
@@ -308,7 +318,7 @@ def test_fix24_sparse_hour_below_floor_keeps_what_it_has():
            _sig("C_otc", "10:05", 0.95, 0.5),
            _sig("C_otc", "10:20", 0.95, 0.5),
            _sig("C_otc", "10:35", 0.95, 0.5)]
-    kept = cross_asset_filter(sig, min_win_rate=0.80, apply_gap=True,
+    kept = cross_asset_filter(sig, min_win_rate=0.80, apply_dedupe=True,
                               min_per_hour=3, floor_win_rate=0.60)
     h09 = [s for s in kept if s["hhmm"].startswith("09")]
     assert h09 == [], h09
@@ -317,31 +327,35 @@ def test_fix24_sparse_hour_below_floor_keeps_what_it_has():
           "keeps what it has")
 
 
-def test_fix24_gap_and_caps():
-    """7-min gap enforced in the new FS mode; max 6/hour; max 12
-    per 2-hour segment; the old default behaviour is unchanged."""
-    # Gap: 09:02 and 09:04 (2 min apart) -> only one survives.
+def test_fix24_dedupe_and_caps():
+    """Fix 64: no fixed 7-min gap — same-move dedupe only; max
+    6/hour; max 12 per 2-hour segment; the old default
+    behaviour is unchanged apart from the gap."""
+    # Dedupe: same asset + same direction 2 min apart -> only
+    # one survives; different assets 2 min apart -> both survive.
     sig = [_sig("A_otc", "09:02", 0.95, 0.9),
+           _sig("A_otc", "09:04", 0.95, 0.9),
            _sig("B_otc", "09:04", 0.95, 0.9),
            _sig("C_otc", "09:20", 0.95, 0.9)]
-    kept = cross_asset_filter(sig, min_win_rate=0.80, apply_gap=True,
+    kept = cross_asset_filter(sig, min_win_rate=0.80, apply_dedupe=True,
                               min_per_hour=3, floor_win_rate=0.60)
-    assert len(kept) == 2, kept
-    assert _min_gap_ok(kept), kept
+    assert len(kept) == 3, kept
+    assert _no_same_move_dup(kept), kept
     # Max 6/hour: 12 candidates in one hour, all 0.95, 5 min apart.
     sig = [_sig("A_otc", f"09:{m:02d}", 0.95, 0.5)
            for m in range(0, 60, 5)]
-    kept = cross_asset_filter(sig, min_win_rate=0.80, apply_gap=True,
+    kept = cross_asset_filter(sig, min_win_rate=0.80, apply_dedupe=True,
                               min_per_hour=3, floor_win_rate=0.60)
     assert len(kept) == 6, kept
-    assert _min_gap_ok(kept), kept
-    # Old default behaviour unchanged (gap on, no round-robin).
+    assert _no_same_move_dup(kept), kept
+    # Old default behaviour unchanged apart from the gap: two
+    # signals 2 min apart on different assets are both kept now.
     pool = [_sig("A_otc", "09:02", 1.0, 0.9),
             _sig("B_otc", "09:04", 1.0, 0.9)]
-    assert len(cross_asset_filter(pool)) == 1
-    assert len(cross_asset_filter(pool, apply_gap=False)) == 2
-    print("PASS Fix 24) 7-min gap enforced, max 6/hour, old default "
-          "behaviour unchanged")
+    assert len(cross_asset_filter(pool)) == 2
+    assert len(cross_asset_filter(pool, apply_dedupe=False)) == 2
+    print("PASS Fix 24) same-move dedupe, max 6/hour, old default "
+          "behaviour unchanged apart from the gap")
 
 
 def test_fix24_tiered_ranking():
@@ -350,7 +364,7 @@ def test_fix24_tiered_ranking():
     sig = [_sig("A_otc", "09:05", 0.85, 0.9),
            _sig("B_otc", "09:20", 0.95, 0.5)]
     kept = cross_asset_filter(sig, min_win_rate=0.80, max_per_hour=1,
-                              apply_gap=True, min_per_hour=1,
+                              apply_dedupe=True, min_per_hour=1,
                               floor_win_rate=0.60)
     assert len(kept) == 1, kept
     assert kept[0]["asset"] == "B_otc" and kept[0]["win_rate"] == 0.95, kept
@@ -471,7 +485,7 @@ def main():
     test_fix24_round_robin_every_hour()
     test_fix24_sparse_hour_fills_lower_pct()
     test_fix24_sparse_hour_below_floor_keeps_what_it_has()
-    test_fix24_gap_and_caps()
+    test_fix24_dedupe_and_caps()
     test_fix24_tiered_ranking()
     test_fix24_days_picker_1_to_10()
     test_fix24_ten_days_used_by_engine()

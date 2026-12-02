@@ -3216,7 +3216,10 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
     majority vote over the last N completed days with data.
     SELECT ALL: the same for every asset in the DB for this mode,
     then the cross-asset filter — Fix 24 (the owner, 2026-11-29):
-    tiered ranking (90%+ first), 7-min gap enforced, max 6/hour.
+    tiered ranking (90%+ first), max 6/hour. Fix 64 (the owner,
+    2026-12-02): the fixed 7-min gap is GONE — gaps emerge
+    naturally from the data; only same-move dedupe remains
+    (same asset + same direction within 3 minutes).
     Fix 63 (the owner, 2026-12-02): the per-hour round-robin and
     sparse-hour fill are OFF — hours vary naturally (some 1-2,
     some 3-6, some empty) instead of every hour being force-filled
@@ -3275,8 +3278,8 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
 
     # Multi-asset selection: a list of assets, or "ALL" for every asset
     # in this mode. Both go through the cross-asset filter (Fix 24:
-    # per-hour round-robin, tiered ranking, 7-min gap, sparse-hour
-    # fill down to the floor).
+    # per-hour round-robin, tiered ranking, sparse-hour fill down
+    # to the floor; Fix 64: no fixed gap — same-move dedupe only).
     if isinstance(asset, list) or asset == "ALL":
         if asset == "ALL":
             db_assets = _filter_assets_by_mode(db.get_assets(), mode,
@@ -3335,7 +3338,10 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
             return (f"{pe('cross')} No signals found after the filter.\n"
                     "Try another window, or wait for the next collection run.")
         # Fix 24 (the owner, 2026-11-29): tiered ranking (90%+
-        # first), 7-min gap enforced, max 6/hour, per-2h cap.
+        # first), max 6/hour, per-2h cap. Fix 64 (the owner,
+        # 2026-12-02): the fixed 7-min gap is GONE — gaps emerge
+        # naturally from the data; only the same-move dedupe
+        # (same asset + same direction within 3 min) applies.
         # Fix 63 (the owner, 2026-12-02): the per-hour round-robin
         # and sparse-hour fill are OFF — min_per_hour=0, so hours
         # vary naturally (some 1-2, some 3-6, some empty) instead
@@ -3343,7 +3349,7 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
         # looked artificially made. Validation (Fix 61) still
         # applies to every kept signal.
         kept = cross_asset_filter(all_signals, min_win_rate=min_wr,
-                                  apply_gap=True, min_per_hour=0,
+                                  apply_dedupe=True, min_per_hour=0,
                                   floor_win_rate=floor_wr)
         # Fix 30: Backtest Lab filter win% check on top (after the
         # filter, so the hour distribution is preserved).
@@ -3476,8 +3482,8 @@ async def _compute_futures_text(context, start, end):
 
     # SELECT ALL: fetch the open assets for this mode (live), 3-at-a-time,
     # then the cross-asset filter — Fix 24 (the owner, 2026-11-29):
-    # per-hour round-robin, tiered ranking, 7-min gap, sparse-hour
-    # fill down to the floor. Without a live login only USDMXN is shown.
+    # per-hour round-robin, tiered ranking, sparse-hour fill down
+    # to the floor (Fix 64: no fixed gap — same-move dedupe only). Without a live login only USDMXN is shown.
     # A list (multi-asset selection) takes the same path, restricted
     # to the picked assets.
     if asset == "ALL" or isinstance(asset, list):
@@ -3522,9 +3528,10 @@ async def _compute_futures_text(context, start, end):
                         "Check the Quotex login / 429 and try again.")
             # Fix 63 (the owner, 2026-12-02): min-per-hour top-up
             # is OFF here too (min_per_hour=0) — hours vary
-            # naturally, like the db path.
+            # naturally, like the db path. Fix 64: the fixed 7-min
+            # gap is gone here too — same-move dedupe only.
             kept = cross_asset_filter(all_signals, min_win_rate=min_wr,
-                                      apply_gap=True, min_per_hour=0,
+                                      apply_dedupe=True, min_per_hour=0,
                                       floor_win_rate=floor_wr)
             # Fix 30: Backtest Lab filter win% check on top (after the
             # round-robin). 1-day live data has win_rate 1.0, so

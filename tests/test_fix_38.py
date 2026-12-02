@@ -215,7 +215,7 @@ def test_fix38_otc_unchanged():
             n_days=len(sel_dates)))
     annotate_validation(all_signals, val_stats)
     kept = cross_asset_filter(all_signals, min_win_rate=0.92,
-                              apply_gap=True, min_per_hour=0,
+                              apply_dedupe=True, min_per_hour=0,
                               floor_win_rate=0.72)
     kept, _rem, dropped = handlers._filter_win_rate(
         kept, 0.92, None, False, stats_by_asset=None,
@@ -239,7 +239,7 @@ def test_fix38_filter_returns_dropped_with_true_wr():
         stats.get("AAA_otc", {}), "AAA_otc", "00:00", "02:59",
         mode="BLACKOUT", min_win_rate=0.72, n_days=9)
     assert sigs, "engine produced no signals"
-    kept = cross_asset_filter(sigs, min_win_rate=0.92, apply_gap=True,
+    kept = cross_asset_filter(sigs, min_win_rate=0.92, apply_dedupe=True,
                               min_per_hour=3, floor_win_rate=0.72)
     kept2, _rem, dropped = handlers._filter_win_rate(
         kept, 0.92, None, True, stats_by_asset=stats,

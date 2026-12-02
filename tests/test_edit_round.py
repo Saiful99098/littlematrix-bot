@@ -104,15 +104,18 @@ def test_gap_removed_in_fs_generators():
     assert len(without_gap) > 16, len(without_gap)
     mins = [int(s["hhmm"][:2]) * 60 + int(s["hhmm"][3:]) for s in without_gap]
     assert any(b - a < 7 for a, b in zip(mins, mins[1:])), mins
-    # Cross-asset: two signals 2 minutes apart.
+    # Cross-asset: two signals 2 minutes apart on DIFFERENT
+    # assets — both kept (Fix 64: the old 7-min gap is gone;
+    # different assets are independent trades).
     pool = [{"asset": "A_otc", "hhmm": "09:02", "direction": "CALL",
              "win_rate": 1.0, "strength": 0.9},
             {"asset": "B_otc", "hhmm": "09:04", "direction": "PUT",
              "win_rate": 1.0, "strength": 0.9}]
-    assert len(cross_asset_filter(pool)) == 1, cross_asset_filter(pool)
-    assert len(cross_asset_filter(pool, apply_gap=False)) == 2
+    assert len(cross_asset_filter(pool)) == 2, cross_asset_filter(pool)
+    assert len(cross_asset_filter(pool, apply_dedupe=False)) == 2
     print("PASS 2) 7-min gap removed in FS generators (default keeps it "
-          "for Auto Live Signal + the verified sample)")
+          "for Auto Live Signal + the verified sample); cross-asset "
+          "signals 2 min apart on different assets are both kept")
 
 
 # ---------------------------------------------------------------------------

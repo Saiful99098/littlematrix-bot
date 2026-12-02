@@ -310,7 +310,7 @@ def test_fix13_long_window_spans_day():
                         "direction": "CALL",
                         "win_rate": 0.9, "strength": 0.5})
     kept = cross_asset_filter(signals, max_per_hour=6, max_total=12,
-                              apply_gap=False)
+                              apply_dedupe=False)
     assert len(kept) > 12, kept  # the global cap is gone
     hhmm = [s["hhmm"] for s in kept]
     assert min(hhmm) <= "01:00", hhmm  # early morning covered
@@ -352,7 +352,7 @@ def test_fix13_long_window_via_engine():
                 db, asset, ["2026-11-21"], "00:00", "23:59",
                 min_win_rate=0.70, apply_gap=False))
         kept = cross_asset_filter(all_signals, min_win_rate=0.70,
-                                  apply_gap=False)
+                                  apply_dedupe=False)
         got = {s["hhmm"] for s in kept}
         assert len(kept) > 12, kept  # the global cap is gone
         assert min(got) <= "01:00", got  # early morning covered

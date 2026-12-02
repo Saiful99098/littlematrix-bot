@@ -38,6 +38,15 @@ Decisions agreed with the owner (see blueprint.md):
   hours vary naturally (some 1-2, some 3-6, some empty) instead
   of every hour being force-filled to exactly 3. Tiered ranking,
   max 6/hour, 7-min gap and the per-2h cap are unchanged.
+- Fix 64 (the owner, 2026-12-02): the fixed 7-min gap is GONE
+  from FS — gaps now emerge naturally from the data (2 min,
+  9 min, 23 min...), like a real analyst's list. The only
+  spacing rule left is same-move dedupe: same asset + same
+  direction within 3 minutes is one trade, so the stronger
+  (higher-ranked) one is kept and the weaker dropped. Different
+  assets (independent trades) and opposite directions (a
+  reversal) can be 1 minute apart. No randomness anywhere —
+  the dedupe is a pure function of (asset, direction, time).
 - BLACKOUT / WHITEOUT (2026-11-27): signal(T) comes from the T-1
   minute's candle on each selected day — BLACKOUT flips it, WHITEOUT
   keeps it — majority vote across days. The printed line carries NO
@@ -54,6 +63,12 @@ from pathlib import Path
 MIN_BODY = 0.00025
 MIN_BODY_RATIO = 0.5
 MIN_GAP_MINUTES = 7
+# Fix 64 (the owner, 2026-12-02): the fixed 7-min gap is gone
+# from FS — this constant now only serves apply_gap_filter(),
+# which the raw per-asset engine still uses (its default path:
+# the verified USDMXN sample + diagnostics). FS itself uses
+# the same-move dedupe window below instead.
+SAME_MOVE_DEDUPE_MINUTES = 3
 MIN_WIN_RATE = 0.70
 # Relative body threshold for other assets: price * 0.0000125
 # USDMXN ~19.9 -> 0.00025 (matches the verified sample),
@@ -223,6 +238,23 @@ def apply_gap_filter(signals, min_gap=MIN_GAP_MINUTES):
             kept.append(s)
             last_min = mins
     return kept
+
+
+def is_same_move(a, b, window=SAME_MOVE_DEDUPE_MINUTES):
+    """Fix 64: True when two signals are the SAME trade — the
+    same asset, the same direction, within `window` minutes of
+    each other. A same-move pair is one market move listed
+    twice, so only the stronger (higher-ranked) one is kept.
+    Different assets are independent trades and opposite
+    directions are a reversal — neither is a duplicate, however
+    close in time. Pure function of (asset, direction, time):
+    no randomness, same input always gives the same answer."""
+    if a.get("asset") != b.get("asset"):
+        return False
+    if a.get("direction") != b.get("direction"):
+        return False
+    return abs(hhmm_to_minutes(a["hhmm"])
+               - hhmm_to_minutes(b["hhmm"])) <= window
 
 
 def ema(values, period):
@@ -665,7 +697,7 @@ def format_signals_list(signals, asset=None, show_direction=True):
 
 
 def cross_asset_filter(all_signals, max_per_hour=6, max_total=12,
-                       min_win_rate=MIN_WIN_RATE, apply_gap=True,
+                       min_win_rate=MIN_WIN_RATE, apply_dedupe=True,
                        min_per_hour=0, floor_win_rate=None):
     """Accuracy-first filter across many assets.
 
@@ -676,13 +708,18 @@ def cross_asset_filter(all_signals, max_per_hour=6, max_total=12,
     (Tier A) always comes before 80-90% (Tier B).
 
     Default behaviour (min_per_hour=0, the old path): drop win_rate
-    < min_win_rate; keep a signal ONLY if it is >= 7 minutes from
-    EVERY already-kept signal (any asset, not just the same minute)
-    — when apply_gap is True; max 1 per same HH:MM (implied by the
-    7-min gap); max max_per_hour per hour; max max_total per
-    2-HOUR segment (00:00-01:59, 02:00-03:59, ..., 22:00-23:59) —
-    so a long window (00:00-23:59) gives signals across the whole
-    day instead of stopping after the first 12 (the owner,
+    < min_win_rate; max 1 per same HH:MM is NOT enforced anymore —
+    Fix 64 (the owner, 2026-12-02) removed the fixed 7-min gap,
+    so signals keep whatever spacing the data gives them (2 min,
+    9 min, 23 min...). The only spacing rule is the same-move
+    dedupe: a candidate is dropped only when an already-kept
+    (higher-ranked) signal is the SAME asset + SAME direction
+    within 3 minutes — one market move listed twice. Different
+    assets and opposite directions are kept however close in
+    time. Max max_per_hour per hour; max max_total per 2-HOUR
+    segment (00:00-01:59, 02:00-03:59, ..., 22:00-23:59) — so a
+    long window (00:00-23:59) gives signals across the whole day
+    instead of stopping after the first 12 (the owner,
     2026-11-29). Fewer, high-accuracy signals win.
 
     Fix 24 (the owner, 2026-11-29) — the FUTURES SIGNAL menu passes
@@ -692,7 +729,8 @@ def cross_asset_filter(all_signals, max_per_hour=6, max_total=12,
       while candidates exist (the old global ranking clustered
       signals in the best hours).
     * Per-hour quota: min_per_hour (target 3, accept 2) to
-      max_per_hour (6) per hour; the 7-min gap is enforced again.
+      max_per_hour (6) per hour; the same-move dedupe is enforced
+      again (Fix 64: it replaced the 7-min gap here too).
     * Sparse-hour fill: an hour still below min_per_hour after the
       primary pass is filled with the next-best signals in that
       hour at a slightly lower win rate — the threshold relaxes in
@@ -710,12 +748,11 @@ def cross_asset_filter(all_signals, max_per_hour=6, max_total=12,
     (some 1-2, some 3-6, some empty). The min_per_hour>0 path is
     kept for the unit tests and for any caller that still wants
     the guarantee.
-    apply_gap: True keeps the original behaviour (Auto Live Signal
-    uses the default); the FUTURES SIGNAL menu used to pass False
-    (the owner, 2026-11-27, replaced the gap with a user-typed
-    win-rate % threshold) — Fix 24 passes True again, so the gap
-    is enforced in FS too. The per-hour / per-segment caps stay
-    either way.
+    apply_dedupe: True (default) applies the Fix 64 same-move
+    dedupe; False keeps everything that passes the win-rate and
+    caps (the old apply_gap=False escape hatch, renamed — the
+    7-min gap it used to switch off no longer exists anywhere
+    in FS).
     """
     floor = (min_win_rate if floor_win_rate is None
              else min(floor_win_rate, min_win_rate))
@@ -730,17 +767,21 @@ def cross_asset_filter(all_signals, max_per_hour=6, max_total=12,
                              -s.get("strength", 0.0),
                              s["hhmm"], s["asset"]))
     kept = []
-    kept_minutes = []
     per_hour = {}
     per_2h = {}
 
     def _try_keep(s):
-        """Keep s if it passes the gap + caps; record it. A
+        """Keep s if it passes the dedupe + caps; record it. A
         rejected signal can never pass later (the kept set only
-        grows), so callers drop it from the pool either way."""
+        grows), so callers drop it from the pool either way.
+        Fix 64: the old >= 7-min gap check is gone — the only
+        spacing rule is the same-move dedupe (same asset + same
+        direction within 3 minutes of an already-kept, i.e.
+        higher-ranked, signal). Candidates are tried in rank
+        order, so the stronger of a same-move pair is the one
+        kept."""
         mins = hhmm_to_minutes(s["hhmm"])
-        if apply_gap and any(abs(mins - k) < MIN_GAP_MINUTES
-                             for k in kept_minutes):
+        if apply_dedupe and any(is_same_move(s, k) for k in kept):
             return False
         hour = s["hhmm"][:2]
         if per_hour.get(hour, 0) >= max_per_hour:
@@ -749,7 +790,6 @@ def cross_asset_filter(all_signals, max_per_hour=6, max_total=12,
         if per_2h.get(segment, 0) >= max_total:
             return False
         kept.append(s)
-        kept_minutes.append(mins)
         per_hour[hour] = per_hour.get(hour, 0) + 1
         per_2h[segment] = per_2h.get(segment, 0) + 1
         return True
@@ -1077,8 +1117,9 @@ def generate_prev_minute_signals_from_stats(stats, asset, start="00:00",
 # validation is applied strictly and no sparse hour is topped
 # up afterwards, so hours vary naturally (some 1-2, some 3-6,
 # some empty). Nothing else changes: the majority vote, the
-# strength cascade, the 7-min gap and the per-hour caps all work
-# on the SELECTION win rate as before.
+# strength cascade, the per-hour caps all work on the SELECTION
+# win rate as before. (Fix 64, 2026-12-02: the 7-min gap that
+# used to sit alongside them is gone — same-move dedupe only.)
 # Validation needs >= 6 days; fewer days keep the old behaviour
 # exactly (there is nothing meaningful to split).
 
