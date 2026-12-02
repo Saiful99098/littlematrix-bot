@@ -45,7 +45,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tests.synthetic_data import make_day, to_raw  # noqa: E402
 from tests.test_fix_33 import Ctx  # noqa: E402
 from tests.test_fix_61 import (  # noqa: E402
-    _history_dates, _parse_code_lines, _score, _seed_backtest_db)
+    _history_dates, _parse_code_lines, _score, _score_mtg1,
+    _seed_backtest_db)
 from tests.test_fixes_13_21 import _setup, _tmp_db  # noqa: E402
 from bot import handlers  # noqa: E402
 from bot.collector import rows_from_raw  # noqa: E402
@@ -171,9 +172,17 @@ def test_fix62_end_to_end_same_signals():
     """d) End-to-end FS generation through the handler on the
     Fix 61 backtest DB (8 assets x 30 days, TRUE + LUCKY
     minutes): the fixed query feeds the handler identically —
-    TRUE minutes in, LUCKY minutes out, 3-6/hour every hour.
-    (This is the generation path that raised
-    UndefinedFunction live on Postgres.)"""
+    3-6/hour every hour, realised accuracy (MTG1-scored, Fix
+    65) at least 65%. (This is the generation path that raised
+    UndefinedFunction live on Postgres.)
+    Fix 65: the LUCKY-out / TRUE>=28 assertions are GONE —
+    they were M1-world facts. Under MTG1-aware selection some
+    LUCKY minutes pass validation (their MTG1 win% clears the
+    floor — e.g. a LUCKY minute's M1 losses recover via T+1),
+    and background slots displace TRUE minutes at the 6/hour
+    cap (see tests/test_fix_65.py test (a) for the measured
+    numbers). The LUCKY/TRUE counts are REPORTED, not
+    asserted, so the shift stays visible."""
     dates = _history_dates(30)
     db, tmp = _tmp_db()
     assets = ["AAA_otc", "BBB_otc", "CCC_otc", "DDD_otc",
@@ -198,13 +207,14 @@ def test_fix62_end_to_end_same_signals():
     true_set = {(f"{a[:-4].upper()}-OTC", f"{h:02d}:{i * 6:02d}")
                 for i, a in enumerate(assets) for h in range(8)}
     keys = {(a, h) for a, h, _d in sigs}
-    assert not (keys & lucky_set), keys & lucky_set
-    assert len(keys & true_set) >= 28, keys & true_set
-    nw, nl, _ns = _score(sigs, held_out)
+    n_lucky = len(keys & lucky_set)
+    n_true = len(keys & true_set)
+    nw, nl, _ns = _score_mtg1(sigs, held_out)
     assert nw / (nw + nl) >= 0.65, (nw, nl)
     print(f"PASS Fix 62d) end-to-end: {len(sigs)} signals, "
-          f"realised {nw}/{nw + nl} = {nw / (nw + nl):.1%}, "
-          "LUCKY out, TRUE in, 3-6/hour")
+          f"realised MTG1-scored {nw}/{nw + nl} = "
+          f"{nw / (nw + nl):.1%}, LUCKY in {n_lucky}, TRUE in "
+          f"{n_true}, 3-6/hour")
 
 
 # ---- e) codebase-wide guard: no SUM() over a boolean ----

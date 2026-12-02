@@ -449,7 +449,8 @@ class CandleDB:
                 out[asset][d].append(candle)
         return out
 
-    def get_minute_stats(self, assets, dates, start="00:00", end="23:59"):
+    def get_minute_stats(self, assets, dates, start="00:00", end="23:59",
+                         mtg1=True):
         """Per-(asset, HH:MM) vote counts + representative candles,
         aggregated IN SQL (Fix 33, the owner, 2026-11-30).
 
@@ -461,11 +462,22 @@ class CandleDB:
         per (asset, minute) that has candles in the window.
 
         Returns {asset: {hhmm: {"calls": int, "puts": int,
+        "mtg_calls": int, "mtg_puts": int,
         "rep": {"open","high","low","close"} | None,
         "rep_voting": {...} | None}}} where:
         - calls/puts count the days whose candle at that HH:MM
           closed up / down (DOJI days count for neither — exactly
           the old majority_vote inputs).
+        - mtg_calls / mtg_puts (Fix 65, the owner, 2026-12-02):
+          MTG1 recoveries — days whose M1 candle went the OTHER
+          way but whose NEXT minute's candle went this way
+          (mtg_calls: T=PUT, T+1=CALL; mtg_puts: T=CALL,
+          T+1=PUT). The MTG1-aware win% for CALL is
+          (calls + mtg_calls) / (calls + puts), for PUT
+          (puts + mtg_puts) / (calls + puts) — the checker's
+          MTG1 rule (same direction, next minute), so the
+          definition is consistent across the bot. A missing or
+          DOJI T+1 never recovers (the M1 loss stands).
         - "rep" is the NEWEST selected day's candle at that HH:MM
           (the old engine's `slot["candle"] = c` overwrite order).
         - "rep_voting" is the newest day's NON-DOJI candle at that
@@ -486,7 +498,29 @@ class CandleDB:
         gap days inside the range. (An earlier window-function
         formulation — ROW_NUMBER + SUM OVER — was correct but
         slower than the old path on SQLite: 13.6 s vs 9.3 s, so
-        it was replaced by this GROUP BY + join form.)"""
+        it was replaced by this GROUP BY + join form.)
+
+        Fix 65 perf: the T+1 candle comes from the SAME scan —
+        LEAD(close - open / ts) OVER (PARTITION BY asset ORDER
+        BY ts) in an inner subquery — so the MTG1 check adds NO
+        second query and NO per-row self-join (a join would be
+        one (asset, ts) index probe per raw row, ~4M probes at
+        ALL x 30 days); one pass, two extra window columns
+        (n_d = the next minute's price move, n_ts = its time),
+        two extra SUM aggregates. The sign of n_d alone decides
+        the T+1 direction (n_d > 0 CALL, n_d < 0 PUT, n_d = 0
+        DOJI, NULL no next row) — one LEAD fewer than carrying
+        n_open and n_close separately. The inner range is extended by
+        60 s so a 23:59 T row can see the next day's 00:00
+        candle; the outer filter (ts < end_utc) keeps that extra
+        row out of the aggregation itself — it is only ever a
+        LEAD target, never a vote. n_ts must be EXACTLY ts + 60 s
+        — a gap day's next existing candle is NOT the next
+        minute, so it never counts as a recovery (the same rule
+        as the checker's NO DATA). mtg1=False runs the old
+        M1-only shape (mtg counts 0) — the timing baseline in
+        tests/test_fix_65.py uses it; production always passes
+        True (the default)."""
         assets = [normalize_asset_name(a) for a in assets]
         dates = sorted(set(dates))
         out = {a: {} for a in assets}
@@ -495,13 +529,43 @@ class CandleDB:
         if self.backend == "postgres":
             ddate = "DATE(ts + INTERVAL '6 hours')"
             hhmm = "to_char(ts + INTERVAL '6 hours', 'HH24:MI')"
+            next_ok = "n_ts = ts + INTERVAL '60 seconds'"
         else:
             ddate = "date(ts, '+6 hours')"
             hhmm = "strftime('%H:%M', ts, '+6 hours')"
+            next_ok = "n_ts = datetime(ts, '+60 seconds')"
         placeholders_a = ",".join("?" * len(assets))
         placeholders_d = ",".join("?" * len(dates))
         start_utc, _ = dhaka_date_range_utc(dates[0])
         _, end_utc = dhaka_date_range_utc(dates[-1])
+        # Fix 65: the LEAD subquery (see the docstring) — the
+        # inner range runs 60 s past end_utc so the last day's
+        # 23:59 rows can see the next day's 00:00 candle; the
+        # outer filter drops that extra row from the counts.
+        params = []
+        if mtg1:
+            end_ext = end_utc + timedelta(minutes=1)
+            inner = (
+                "SELECT asset, ts, open, close, "
+                "LEAD(close - open) OVER "
+                "(PARTITION BY asset ORDER BY ts) AS n_d, "
+                "LEAD(ts) OVER (PARTITION BY asset ORDER BY ts) "
+                "AS n_ts "
+                "FROM candles "
+                f"WHERE asset IN ({placeholders_a}) "
+                "AND ts >= ? AND ts < ? "
+            )
+            from_clause = f"FROM ({inner}) s WHERE ts < ? "
+            params.extend((*assets, utc_iso(start_utc),
+                           utc_iso(end_ext), utc_iso(end_utc)))
+        else:
+            from_clause = (
+                "FROM candles "
+                f"WHERE asset IN ({placeholders_a}) "
+                "AND ts >= ? AND ts < ? "
+            )
+            params.extend((*assets, utc_iso(start_utc),
+                           utc_iso(end_utc)))
         # Fix 61 perf (the owner, 2026-12-02 — hard 10-15 s
         # generation budget): the aggregation scans ~4M rows for
         # ALL x 30 days, and every per-row function call costs.
@@ -520,22 +584,33 @@ class CandleDB:
         full_day = (start == "00:00" and end == "23:59")
         hhmm_filter = "" if full_day else \
             f"AND {hhmm} BETWEEN ? AND ? "
+        if mtg1:
+            mtg_select = (
+                ", SUM(CASE WHEN close < open AND "
+                f"{next_ok} AND n_d > 0 THEN 1 ELSE 0 END) "
+                "AS mtg_calls, "
+                "SUM(CASE WHEN close > open AND "
+                f"{next_ok} AND n_d < 0 THEN 1 ELSE 0 END) "
+                "AS mtg_puts"
+            )
+        else:
+            mtg_select = ""
         grouped = (
             "SELECT asset, "
             f"{hhmm} AS hhmm, "
             "SUM(CASE WHEN close > open THEN 1 ELSE 0 END) AS calls, "
-            "SUM(CASE WHEN close < open THEN 1 ELSE 0 END) AS puts, "
+            "SUM(CASE WHEN close < open THEN 1 ELSE 0 END) AS puts"
+            f"{mtg_select}, "
             "MAX(ts) AS max_ts, "
             "MAX(CASE WHEN close <> open THEN ts END) AS max_ts_voting "
-            "FROM candles "
-            f"WHERE asset IN ({placeholders_a}) "
-            "AND ts >= ? AND ts < ? "
+            f"{from_clause}"
             f"{date_filter}"
             f"{hhmm_filter}"
             f"GROUP BY asset, {hhmm}"
         )
         sql = (
             "SELECT g.asset, g.hhmm, g.calls, g.puts, "
+            f"{'g.mtg_calls, g.mtg_puts, ' if mtg1 else ''}"
             "r.open, r.high, r.low, r.close, "
             "rv.open, rv.high, rv.low, rv.close "
             "FROM (" + grouped + ") g "
@@ -544,12 +619,17 @@ class CandleDB:
             "AND rv.ts = g.max_ts_voting "
             "ORDER BY g.asset, g.hhmm"
         )
-        cur = self._execute(
-            sql, (*assets, utc_iso(start_utc), utc_iso(end_utc),
-                  *([] if date_filter == "" else dates),
-                  *([] if full_day else (start, end))))
-        for (asset, hh, calls, puts, ro, rh, rl, rc,
-             vo, vh, vl, vc) in cur.fetchall():
+        params.extend([] if date_filter == "" else dates)
+        params.extend([] if full_day else (start, end))
+        cur = self._execute(sql, tuple(params))
+        for row in cur.fetchall():
+            if mtg1:
+                (asset, hh, calls, puts, mtg_calls, mtg_puts,
+                 ro, rh, rl, rc, vo, vh, vl, vc) = row
+            else:
+                (asset, hh, calls, puts,
+                 ro, rh, rl, rc, vo, vh, vl, vc) = row
+                mtg_calls = mtg_puts = 0
             rep = ({"open": float(ro), "high": float(rh),
                     "low": float(rl), "close": float(rc)}
                    if ro is not None else None)
@@ -557,11 +637,13 @@ class CandleDB:
                            "low": float(vl), "close": float(vc)}
                           if vo is not None else None)
             out[asset][hh] = {"calls": int(calls), "puts": int(puts),
+                              "mtg_calls": int(mtg_calls),
+                              "mtg_puts": int(mtg_puts),
                               "rep": rep, "rep_voting": rep_voting}
         return out
 
     def get_minute_stats_split(self, assets, sel_dates, val_dates,
-                               start="00:00", end="23:59"):
+                               start="00:00", end="23:59", mtg1=True):
         """Per-(asset, HH:MM) vote counts for BOTH Fix 61 windows
         in ONE SQL query (the owner, 2026-12-02 — hard 10-15 s
         generation budget: the validation must NOT double the
@@ -569,23 +651,24 @@ class CandleDB:
 
         Returns (sel_stats, val_stats), each in the exact
         get_minute_stats() shape {asset: {hhmm: {"calls", "puts",
-        "rep", "rep_voting"}}}. The single GROUP BY scans the
-        union date range once; conditional aggregation splits the
-        counts — plain union SUMs minus the validation-window
-        SUMs (CASE WHEN ts >= the validation start) = the
-        selection counts, exact because every row is either
-        before or after the one UTC boundary — so the validation
-        adds ~zero extra query cost over the old one-window
-        query: same rows scanned once, same GROUP BY, two extra
-        SUM columns (measured: the naive 6-aggregate form cost
-        2.92 s vs 2.28 s for the old query at 30 assets x 30
-        days; this derived form costs 2.71 s). (The boundary is
-        a UTC timestamp, not a per-row Dhaka-date evaluation:
-        date(ts, '+6 hours') is a function call, and six CASEs
-        evaluating it made the first version of this query ~65%
-        SLOWER than the old one — measured 30 assets x 30 days,
-        6.50 s vs 3.95 s. The ts comparison is a cheap text
-        comparison on the indexed column.) The representative candles ("rep" /
+        "mtg_calls", "mtg_puts", "rep", "rep_voting"}}}. The
+        single GROUP BY scans the union date range once;
+        conditional aggregation splits the counts — plain union
+        SUMs minus the validation-window SUMs (CASE WHEN ts >=
+        the validation start) = the selection counts, exact
+        because every row is either before or after the one UTC
+        boundary — so the validation adds ~zero extra query cost
+        over the old one-window query: same rows scanned once,
+        same GROUP BY, two extra SUM columns (measured: the
+        naive 6-aggregate form cost 2.92 s vs 2.28 s for the old
+        query at 30 assets x 30 days; this derived form costs
+        2.71 s). (The boundary is a UTC timestamp, not a
+        per-row Dhaka-date evaluation: date(ts, '+6 hours') is
+        a function call, and six CASEs evaluating it made the
+        first version of this query ~65% SLOWER than the old one
+        — measured 30 assets x 30 days, 6.50 s vs 3.95 s. The
+        ts comparison is a cheap text comparison on the indexed
+        column.) The representative candles ("rep" /
         "rep_voting") are fetched ONLY for the selection window
         (two indexed joins, exactly like get_minute_stats); the
         validation side carries counts only — rep/rep_voting are
@@ -593,6 +676,17 @@ class CandleDB:
         signal_engine.annotate_validation, reads calls/puts and
         never touches a representative candle. A minute present
         in only one window gets 0 counts + None reps in the other.
+
+        Fix 65 (the owner, 2026-12-02): the MTG1 recovery counts
+        (mtg_calls / mtg_puts — see get_minute_stats) are
+        aggregated the same way — union SUMs minus validation
+        SUMs = selection, exact by the same boundary argument —
+        from the SAME single scan: the T+1 candle comes from the
+        LEAD() subquery (see get_minute_stats), so the MTG1
+        check adds no second query. The validation window's mtg
+        counts are what make Fix 61 validation MTG1-aware too.
+        mtg1=False runs the old M1-only shape (mtg counts 0) —
+        the timing baseline in tests/test_fix_65.py uses it.
 
         Correct by construction: the counts equal two separate
         get_minute_stats() calls (one per window) — asserted in
@@ -611,8 +705,10 @@ class CandleDB:
             return out_sel, out_val
         if self.backend == "postgres":
             hhmm = "to_char(ts + INTERVAL '6 hours', 'HH24:MI')"
+            next_ok = "n_ts = ts + INTERVAL '60 seconds'"
         else:
             hhmm = "strftime('%H:%M', ts, '+6 hours')"
+            next_ok = "n_ts = datetime(ts, '+60 seconds')"
         all_dates = sorted(set(sel_dates) | set(val_dates))
         # The split MUST partition one consecutive date range
         # (split_validation_dates guarantees this: selection =
@@ -662,9 +758,66 @@ class CandleDB:
         # SUM(close > open) form worked on SQLite but Postgres
         # rejects SUM() over a boolean ("function sum(boolean)
         # does not exist") and FS generation failed live.
+        # Fix 65: the MTG1 counts use the same derived form
+        # (union minus validation); the T+1 candle comes from
+        # the LEAD() subquery (see get_minute_stats) — the
+        # inner range runs 60 s past end_utc so the last day's
+        # 23:59 rows can see the next day's 00:00 candle, and
+        # the outer filter keeps that extra row out of the
+        # counts (it is only ever a LEAD target).
         full_day = (start == "00:00" and end == "23:59")
         hhmm_filter = "" if full_day else \
             f"AND {hhmm} BETWEEN ? AND ? "
+        params = []
+        if mtg1:
+            end_ext = end_utc + timedelta(minutes=1)
+            inner = (
+                "SELECT asset, ts, open, close, "
+                "LEAD(close - open) OVER "
+                "(PARTITION BY asset ORDER BY ts) AS n_d, "
+                "LEAD(ts) OVER (PARTITION BY asset ORDER BY ts) "
+                "AS n_ts "
+                "FROM candles "
+                f"WHERE asset IN ({placeholders_a}) "
+                "AND ts >= ? AND ts < ? "
+            )
+            from_clause = f"FROM ({inner}) s WHERE ts < ? "
+            mtg_union_select = (
+                ", SUM(CASE WHEN close < open AND "
+                f"{next_ok} AND n_d > 0 THEN 1 ELSE 0 END) "
+                "AS mtg_calls_union, "
+                "SUM(CASE WHEN close > open AND "
+                f"{next_ok} AND n_d < 0 THEN 1 ELSE 0 END) "
+                "AS mtg_puts_union"
+            )
+            mtg_val_select = (
+                ", SUM(CASE WHEN ts >= ? AND close < open AND "
+                f"{next_ok} AND n_d > 0 THEN 1 ELSE 0 END) "
+                "AS mtg_calls_val, "
+                "SUM(CASE WHEN ts >= ? AND close > open AND "
+                f"{next_ok} AND n_d < 0 THEN 1 ELSE 0 END) "
+                "AS mtg_puts_val"
+            )
+            # Param order: the grouped SELECT's `?`s first
+            # (calls_val, puts_val, mtg_calls_val, mtg_puts_val,
+            # max_ts_sel, max_ts_voting_sel), then the inner
+            # WHERE (assets, start_utc, end_ext), then the outer
+            # WHERE (end_utc), then the window filter.
+            params.extend([val_start] * 6)
+            params.extend((*assets, utc_iso(start_utc),
+                           utc_iso(end_ext), utc_iso(end_utc)))
+        else:
+            from_clause = (
+                "FROM candles "
+                f"WHERE asset IN ({placeholders_a}) "
+                "AND ts >= ? AND ts < ? "
+            )
+            mtg_union_select = ""
+            mtg_val_select = ""
+            params.extend([val_start] * 4)
+            params.extend((*assets, utc_iso(start_utc),
+                           utc_iso(end_utc)))
+        params.extend([] if full_day else (start, end))
         grouped = (
             "SELECT asset, "
             f"{hhmm} AS hhmm, "
@@ -675,19 +828,21 @@ class CandleDB:
             "SUM(CASE WHEN ts >= ? AND close > open THEN 1 ELSE 0 END) "
             "AS calls_val, "
             "SUM(CASE WHEN ts >= ? AND close < open THEN 1 ELSE 0 END) "
-            "AS puts_val, "
+            "AS puts_val"
+            f"{mtg_union_select}"
+            f"{mtg_val_select}, "
             "MAX(CASE WHEN ts < ? THEN ts END) AS max_ts_sel, "
             "MAX(CASE WHEN ts < ? AND close <> open THEN ts END) "
             "AS max_ts_voting_sel "
-            "FROM candles "
-            f"WHERE asset IN ({placeholders_a}) "
-            "AND ts >= ? AND ts < ? "
+            f"{from_clause}"
             f"{hhmm_filter}"
             f"GROUP BY asset, {hhmm}"
         )
         sql = (
             "SELECT g.asset, g.hhmm, "
             "g.calls_union, g.puts_union, g.calls_val, g.puts_val, "
+            f"{'g.mtg_calls_union, g.mtg_puts_union, '
+              'g.mtg_calls_val, g.mtg_puts_val, ' if mtg1 else ''}"
             "r.open, r.high, r.low, r.close, "
             "rv.open, rv.high, rv.low, rv.close "
             "FROM (" + grouped + ") g "
@@ -697,12 +852,16 @@ class CandleDB:
             "AND rv.ts = g.max_ts_voting_sel "
             "ORDER BY g.asset, g.hhmm"
         )
-        cur = self._execute(
-            sql, (val_start, val_start, val_start, val_start,
-                  *assets, utc_iso(start_utc), utc_iso(end_utc),
-                  *([] if full_day else (start, end))))
-        for (asset, hh, c_union, p_union, c_val, p_val,
-             ro, rh, rl, rc, vo, vh, vl, vc) in cur.fetchall():
+        cur = self._execute(sql, tuple(params))
+        for row in cur.fetchall():
+            if mtg1:
+                (asset, hh, c_union, p_union, c_val, p_val,
+                 mc_union, mp_union, mc_val, mp_val,
+                 ro, rh, rl, rc, vo, vh, vl, vc) = row
+            else:
+                (asset, hh, c_union, p_union, c_val, p_val,
+                 ro, rh, rl, rc, vo, vh, vl, vc) = row
+                mc_union = mp_union = mc_val = mp_val = 0
             rep = ({"open": float(ro), "high": float(rh),
                     "low": float(rl), "close": float(rc)}
                    if ro is not None else None)
@@ -713,11 +872,15 @@ class CandleDB:
             # validation) — exact, see the grouped query above.
             out_sel[asset][hh] = {"calls": int(c_union) - int(c_val),
                                   "puts": int(p_union) - int(p_val),
+                                  "mtg_calls": int(mc_union) - int(mc_val),
+                                  "mtg_puts": int(mp_union) - int(mp_val),
                                   "rep": rep, "rep_voting": rep_voting}
             # Validation side: counts only (rep/rep_voting None
             # by design — see the docstring).
             out_val[asset][hh] = {"calls": int(c_val),
                                   "puts": int(p_val),
+                                  "mtg_calls": int(mc_val),
+                                  "mtg_puts": int(mp_val),
                                   "rep": None, "rep_voting": None}
         return out_sel, out_val
 

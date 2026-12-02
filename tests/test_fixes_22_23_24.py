@@ -434,7 +434,12 @@ def test_fix24_ten_days_used_by_engine():
     s0905 = [s for s in sigs if s["hhmm"] == "09:05"]
     assert len(s0905) == 1, s0905
     assert s0905[0]["direction"] == "CALL", s0905
-    assert s0905[0]["win_rate"] == 0.9, s0905
+    # Fix 65: the single PUT day (i == 3) recovered via MTG1 —
+    # its T+1 (09:06) went CALL — so the win% is 10/10 = 1.0,
+    # not 9/10 = 0.9 (mtg_wins == 1). The 10-day vote still
+    # uses all 10 days; MTG1 only recovers the one loss.
+    assert s0905[0]["win_rate"] == 1.0, s0905
+    assert s0905[0].get("mtg_wins") == 1, s0905
     assert s0905[0]["days"] == 10, s0905
     print("PASS Fix 24) 10 days used: 9-1 vote over 10 days -> 90% "
           "signal with days=10")

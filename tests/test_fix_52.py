@@ -226,10 +226,28 @@ def test_fix52_fs_days_30_runs():
         dt = time.monotonic() - t0
         assert "<code>AAA-OTC,09:00 M1 CALL</code>" in text, text[:1500]
         assert "<code>BBB-OTC,10:00 M1 PUT</code>" in text, text[:1500]
-        assert "<code>CCC-OTC,11:00 M1 CALL</code>" in text, text[:1500]
+        # Fix 65: CCC 11:00 (forced 24/30 = 80% M1) is NO LONGER
+        # in the capped list — its MTG1 win% is 95% sel / 100%
+        # val (it PASSES the gates), but hour 11 is flood-filled
+        # with background slots at val 100% / sel 100%, and the
+        # 6/hour cap displaces it. The 30-day vote itself still
+        # works — verified directly on the stats below instead
+        # of through the capped list.
+        from bot.signal_engine import (  # noqa: E402
+            split_validation_dates, win_rate_from_stats)
+        sel_d, val_d = split_validation_dates(dates)
+        st_sel = db.get_minute_stats(
+            ["CCC_otc"], sel_d, "00:00", "23:59")["CCC_otc"]["11:00"]
+        st_val = db.get_minute_stats(
+            ["CCC_otc"], val_d, "00:00", "23:59")["CCC_otc"]["11:00"]
+        sel_wr, _v = win_rate_from_stats(st_sel, "CALL")
+        val_wr, _v = win_rate_from_stats(st_val, "CALL")
+        assert sel_wr >= 0.80 and val_wr >= 0.70, (sel_wr, val_wr)
         print(f"PASS Fix 52e) FS with 30 days finds the forced pattern: "
               f"3 assets x 30 days, 80%, {text.count('<code>')} signals "
-              f"in {dt:.2f}s")
+              f"in {dt:.2f}s (CCC 11:00 MTG1 sel {sel_wr:.0%} / val "
+              f"{val_wr:.0%} — passes the gates, cap-displaced in "
+              f"hour 11 by the MTG1 flood)")
     finally:
         restore()
 

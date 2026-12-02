@@ -47,6 +47,34 @@ Decisions agreed with the owner (see blueprint.md):
   assets (independent trades) and opposite directions (a
   reversal) can be 1 minute apart. No randomness anywhere —
   the dedupe is a pure function of (asset, direction, time).
+- Fix 65 (the owner, 2026-12-02): ALL FS signals are MTG1
+  signals now — the win% is MTG1-aware in every mode. Per
+  (asset, HH:MM) and day: an M1 candle win is a win; an M1
+  loss is a win too when the NEXT minute's candle went the
+  SAME direction (the checker's MTG1 rule — same direction,
+  next minute — so the definition is consistent across the
+  bot). Win% = (M1 wins + MTG1 wins) / voting days (DOJI /
+  NO DATA excluded, as before). The direction is still the
+  M1 majority vote; MTG1 only recovers losses, it never
+  flips the direction. Fix 61 validation is MTG1-aware the
+  same way (selection AND validation use the MTG1-aware
+  win%). No MTG / Non-MTG button (unlike CHECKER) and no
+  separate backup line — the signal format already says
+  MTG1. A missing or DOJI T+1 leaves the M1 loss standing
+  (no invented data); a 23:59 T candle's T+1 is the next
+  day's 00:00 when that day is in the data.
+- Fix 66 (the owner, 2026-12-02): MTG1-aware SELECTION is
+  hardened — Fix 65's MTG1-selected list realised only 76.6%
+  (MTG1 win% is noisier: 253 slots passed both gates vs 23
+  M1-only, and neighbour-inflated background slots displaced
+  TRUE minutes). Two gates now: (a) direct winner — M1 win%
+  >= typed% AND M1 validation >= floor; (b) recovery slot —
+  MTG1 win% >= typed% AND M1 win% >= max(typed% - 20, 60%)
+  AND the same M1 floor in validation. Ranking is
+  M1-validation-first, then MTG1 validation, then M1
+  selection. MTG1 trading still helps (same M1 set scored
+  89.6% MTG1-aware vs 81.2% M1-only) — only the selection
+  is hardened, not the method.
 - BLACKOUT / WHITEOUT (2026-11-27): signal(T) comes from the T-1
   minute's candle on each selected day — BLACKOUT flips it, WHITEOUT
   keeps it — majority vote across days. The printed line carries NO
@@ -320,6 +348,19 @@ def generate_futures_signals(days_data, asset, start="00:00", end="23:59",
     replaced the gap with a user-typed win-rate % threshold there.
     """
     n_days = len(days_data)
+    # Per-day lookup (hhmm -> candle) for the Fix 65 MTG1
+    # count below, and the global datetime -> direction map for
+    # the T+1 candle (built from ALL minutes, not just the
+    # window — a T+1 can sit one minute past `end`).
+    by_day = []
+    for day in days_data:
+        lookup = {}
+        for raw in day:
+            c = normalize_candle(raw)
+            if c["hhmm"]:
+                lookup[c["hhmm"]] = c
+        by_day.append(lookup)
+    next_dir = _next_minute_directions(by_day)
     # Group directions + representative candle (last day) by HH:MM.
     by_minute = {}
     for day in days_data:
@@ -339,9 +380,33 @@ def generate_futures_signals(days_data, asset, start="00:00", end="23:59",
     signals = []
     for hhmm in sorted(by_minute):
         slot = by_minute[hhmm]
-        direction, win_rate, calls, puts = majority_vote(slot["dirs"])
+        direction, _m1_wr, calls, puts = majority_vote(slot["dirs"])
         if direction is None:
             continue  # tie (e.g. 1-1 on 2 days) or only DOJI
+        # Fix 65: the MTG1-aware win% — an M1 loss on a day is
+        # a win when that day's NEXT minute went the signal
+        # direction (the checker's MTG1 rule). The direction
+        # stays the M1 majority; MTG1 only recovers losses.
+        # A missing or DOJI T+1 leaves the loss standing.
+        wins = votes = mtg_wins = 0
+        for lookup in by_day:
+            c = lookup.get(hhmm)
+            if c is None:
+                continue
+            d = candle_direction(c)
+            if d == "DOJI":
+                continue
+            votes += 1
+            if d == direction:
+                wins += 1
+            else:
+                key = _next_minute_key(c["datetime"])
+                if key is not None and next_dir.get(key) == direction:
+                    wins += 1
+                    mtg_wins += 1
+        if votes == 0:
+            continue
+        win_rate = wins / votes
         # Win-rate filter: only for multi-day (1-day vote is always 100%).
         if n_days >= 2 and win_rate < min_win_rate:
             continue
@@ -350,8 +415,13 @@ def generate_futures_signals(days_data, asset, start="00:00", end="23:59",
             "hhmm": hhmm,
             "direction": direction,
             "win_rate": win_rate,
+            # Fix 66: the M1-only selection win% (majority_vote
+            # already returns it) — the two-gate selection and
+            # the M1-first ranking read this.
+            "_m1_wr": _m1_wr,
             "calls": calls,
             "puts": puts,
+            "mtg_wins": mtg_wins,
             "days": n_days,
             "_candle": slot["candle"],
         })
@@ -459,6 +529,49 @@ def _prev_hhmm(hhmm):
         h -= 1
         m = 59
     return f"{h:02d}:{m:02d}"
+
+
+def _next_hhmm(hhmm):
+    """One minute later, or None for 23:59 (its next minute
+    belongs to the next day, which is not in the selected days
+    — the caller looks at the next day's 00:00 instead when it
+    has it)."""
+    h, m = map(int, hhmm.split(":"))
+    if h == 23 and m == 59:
+        return None
+    m += 1
+    if m >= 60:
+        h += 1
+        m -= 60
+    return f"{h:02d}:{m:02d}"
+
+
+def _next_minute_key(dt_str):
+    """'YYYY-MM-DD HH:MM:SS' -> the next minute's 'YYYY-MM-DD
+    HH:MM' key, or None when the datetime does not parse.
+    (Fix 65: the raw engines look the T+1 candle up by its
+    datetime, so a 23:59 T candle's T+1 is the next day's
+    00:00 when that day is in the data.)"""
+    try:
+        from datetime import datetime as _dt, timedelta as _td
+        dt = _dt.strptime(dt_str[:16], "%Y-%m-%d %H:%M") + _td(minutes=1)
+        return dt.strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return None
+
+
+def _next_minute_directions(by_day):
+    """{datetime 'YYYY-MM-DD HH:MM': 'CALL'/'PUT'} for every
+    non-DOJI candle in the per-day lookups (Fix 65: the raw
+    engines' T+1 lookup table — one map across ALL days, so
+    the day boundary is crossed exactly like the SQL LEAD)."""
+    out = {}
+    for lookup in by_day:
+        for c in lookup.values():
+            d = candle_direction(c)
+            if d != "DOJI" and c.get("datetime"):
+                out[c["datetime"][:16]] = d
+    return out
 
 
 def ai_next_signal(db, asset, now=None, min_agree=4, history_days=5,
@@ -603,6 +716,10 @@ def generate_prev_minute_signals(days_data, asset, start="00:00",
     signals = []
     start_m = hhmm_to_minutes(start)
     end_m = hhmm_to_minutes(end)
+    # Fix 65: the T+1 direction map for the MTG1-aware TRUE
+    # win% below (same rule as the checker: an M1 loss is a win
+    # when the next minute went the signal direction).
+    next_dir = _next_minute_directions(by_day)
     for mins in range(start_m, end_m + 1):
         hhmm = f"{mins // 60:02d}:{mins % 60:02d}"
         prev = _prev_hhmm(hhmm)
@@ -631,9 +748,18 @@ def generate_prev_minute_signals(days_data, asset, start="00:00",
         # candle (or < 2 days): win_rate stays the T-1
         # consistency, so 1-day data and T-less fixtures keep the
         # old behaviour.
+        # Fix 65: the TRUE win% is MTG1-aware — an M1 loss on a
+        # day is a win when that day's NEXT minute went the
+        # signal direction (the checker's MTG1 rule).
         win_rate = t1_win_rate
+        mtg_wins = 0
+        # Fix 66: the M1-only TRUE win% (direct T wins only, no
+        # MTG1 recoveries) — the two-gate selection and the
+        # M1-first ranking read it; it falls back to the T-1
+        # consistency exactly when win_rate does.
+        m1_wr = t1_win_rate
         if n_days >= 2:
-            t_wins = t_votes = 0
+            t_wins = t_votes = t_m1_wins = 0
             for lookup in by_day:
                 c = lookup.get(hhmm)
                 if c is None:
@@ -644,8 +770,15 @@ def generate_prev_minute_signals(days_data, asset, start="00:00",
                 t_votes += 1
                 if d == direction:
                     t_wins += 1
+                    t_m1_wins += 1
+                else:
+                    key = _next_minute_key(c["datetime"])
+                    if key is not None and next_dir.get(key) == direction:
+                        t_wins += 1
+                        mtg_wins += 1
             if t_votes > 0:
                 win_rate = t_wins / t_votes
+                m1_wr = t_m1_wins / t_votes
         if n_days >= 2 and win_rate < min_win_rate:
             continue
         signals.append({
@@ -653,9 +786,11 @@ def generate_prev_minute_signals(days_data, asset, start="00:00",
             "hhmm": hhmm,
             "direction": direction,
             "win_rate": win_rate,
+            "_m1_wr": m1_wr,
             "t1_win_rate": t1_win_rate,
             "calls": calls,
             "puts": puts,
+            "mtg_wins": mtg_wins,
             "days": n_days,
             "_candle": rep,
         })
@@ -762,8 +897,20 @@ def cross_asset_filter(all_signals, max_per_hour=6, max_total=12,
     # then strength. Signals without `_val_wr` (no validation:
     # < 6 days, live/sample 1-day data, Auto Live) fall back to
     # win_rate as the first key, so the order is exactly as before.
-    pool.sort(key=lambda s: (-s.get("_val_wr", s.get("win_rate", 0.0)),
-                             -s.get("win_rate", 0.0),
+    # Fix 66: rank M1-validation-first — `_val_m1_wr` (the M1-only
+    # recent-window win rate) before the MTG1-aware `_val_wr`,
+    # then the M1 selection win rate. The M1 rate is the least
+    # noisy quality signal: ranking by the MTG1 validation rate
+    # (Fix 65) let neighbour-inflated background slots (MTG1
+    # validation 100% on a forced neighbour minute) displace
+    # TRUE minutes (M1 validation ~95%). Without `_val_m1_wr`
+    # the fallback is the M1 selection rate `_m1_wr`, then the
+    # MTG1-aware win_rate — so hand-built dicts keep working.
+    pool.sort(key=lambda s: (-s.get("_val_m1_wr",
+                                    s.get("_m1_wr",
+                                          s.get("win_rate", 0.0))),
+                             -s.get("_val_wr", s.get("win_rate", 0.0)),
+                             -s.get("_m1_wr", s.get("win_rate", 0.0)),
                              -s.get("strength", 0.0),
                              s["hhmm"], s["asset"]))
     kept = []
@@ -990,10 +1137,21 @@ def generate_futures_signals_from_stats(stats, asset, start="00:00",
         total = calls + puts
         if total == 0:
             continue  # only DOJI days (or no days) at this minute
+        # Fix 65: the MTG1-aware win% — an M1 loss on a day is
+        # a win when that day's NEXT minute went the signal
+        # direction (the checker's MTG1 rule, aggregated in SQL
+        # as mtg_calls / mtg_puts). The direction stays the M1
+        # majority; MTG1 only recovers losses.
         if calls > puts:
-            direction, win_rate = "CALL", calls / total
+            direction = "CALL"
+            mtg_wins = st.get("mtg_calls", 0)
+            win_rate = (calls + mtg_wins) / total
+            m1_wr = calls / total
         elif puts > calls:
-            direction, win_rate = "PUT", puts / total
+            direction = "PUT"
+            mtg_wins = st.get("mtg_puts", 0)
+            win_rate = (puts + mtg_wins) / total
+            m1_wr = puts / total
         else:
             continue  # tie (e.g. 1-1 on 2 days)
         if n_days >= 2 and win_rate < min_win_rate:
@@ -1006,8 +1164,12 @@ def generate_futures_signals_from_stats(stats, asset, start="00:00",
             "hhmm": hhmm,
             "direction": direction,
             "win_rate": win_rate,
+            # Fix 66: the M1-only selection win% — the two-gate
+            # selection and the M1-first ranking read this.
+            "_m1_wr": m1_wr,
             "calls": calls,
             "puts": puts,
+            "mtg_wins": mtg_wins,
             "days": n_days,
             "_candle": rep,
         })
@@ -1075,15 +1237,26 @@ def generate_prev_minute_signals_from_stats(stats, asset, start="00:00",
         else:
             continue  # tie
         # Fix 41: true win% from the T minute's aggregated votes.
+        # Fix 65: the TRUE win% is MTG1-aware — win_rate_from_stats
+        # counts M1 wins in the direction PLUS MTG1 recoveries
+        # (an M1 loss whose next minute went the signal direction).
+        # Fix 66: `_m1_wr` is the M1-only TRUE win% (no
+        # recoveries) — the two-gate selection and the M1-first
+        # ranking read it; it falls back to the T-1 consistency
+        # exactly when win_rate does.
         win_rate = t1_win_rate
+        mtg_wins = 0
+        m1_wr = t1_win_rate
         if n_days >= 2:
             tst = stats.get(hhmm)
             if tst:
-                t_wins = (tst["calls"] if direction == "CALL"
-                          else tst["puts"])
-                t_votes = tst["calls"] + tst["puts"]
-                if t_votes > 0:
-                    win_rate = t_wins / t_votes
+                wr, _votes = win_rate_from_stats(tst, direction)
+                if wr is not None:
+                    win_rate = wr
+                    mtg_wins = mtg_wins_from_stats(tst, direction)
+                m1w, _v = m1_win_rate_from_stats(tst, direction)
+                if m1w is not None:
+                    m1_wr = m1w
         if n_days >= 2 and win_rate < min_win_rate:
             continue
         rep = st.get("rep_voting")
@@ -1094,9 +1267,11 @@ def generate_prev_minute_signals_from_stats(stats, asset, start="00:00",
             "hhmm": hhmm,
             "direction": direction,
             "win_rate": win_rate,
+            "_m1_wr": m1_wr,
             "t1_win_rate": t1_win_rate,
             "calls": calls,
             "puts": puts,
+            "mtg_wins": mtg_wins,
             "days": n_days,
             "_candle": rep,
         })
@@ -1180,11 +1355,29 @@ def split_validation_dates(dates):
     return dates[:sel_n], dates[sel_n:]
 
 
-def win_rate_from_stats(st, direction):
-    """(win_rate, votes) for one minute's aggregated stats in one
-    direction: wins = calls (CALL) or puts (PUT), votes = all
-    non-DOJI days (DOJI excluded, exactly like majority_vote).
-    (None, 0) when there are no voting days."""
+def mtg_wins_from_stats(st, direction):
+    """Fix 65: MTG1 recovery wins for one minute's aggregated
+    stats in one direction — days whose M1 candle went the
+    OTHER way but whose NEXT minute's candle went this way
+    (the checker's MTG1 rule: same direction, next minute).
+    0 when the stats carry no mtg counts (M1-only callers,
+    e.g. hand-built fixtures or mtg1=False queries)."""
+    if not st:
+        return 0
+    return (st.get("mtg_calls", 0) if direction == "CALL"
+            else st.get("mtg_puts", 0))
+
+
+def m1_win_rate_from_stats(st, direction):
+    """Fix 66: the M1-ONLY win rate for one minute's aggregated
+    stats in one direction — plain M1 wins / voting days, no
+    MTG1 recoveries (the mirror of win_rate_from_stats, which
+    is MTG1-aware since Fix 65). (None, 0) when there are no
+    voting days. The two-gate selection needs both numbers:
+    the M1 rate is the least noisy quality signal (a slot
+    whose MTG1 rate is inflated only by a forced/lucky
+    neighbour minute has a LOW M1 rate), so it guards the
+    MTG1 rate."""
     if not st:
         return None, 0
     calls, puts = st.get("calls", 0), st.get("puts", 0)
@@ -1192,6 +1385,28 @@ def win_rate_from_stats(st, direction):
     if votes == 0:
         return None, 0
     wins = calls if direction == "CALL" else puts
+    return wins / votes, votes
+
+
+def win_rate_from_stats(st, direction):
+    """(win_rate, votes) for one minute's aggregated stats in one
+    direction: wins = calls (CALL) or puts (PUT), votes = all
+    non-DOJI days (DOJI excluded, exactly like majority_vote).
+    (None, 0) when there are no voting days.
+
+    Fix 65: the win rate is MTG1-aware — wins also include the
+    MTG1 recoveries (M1 loss, next minute same direction), so
+    a slot's win% can only rise versus the M1-only number, and
+    Fix 61 validation (which reads this helper) is MTG1-aware
+    the same way, in both windows."""
+    if not st:
+        return None, 0
+    calls, puts = st.get("calls", 0), st.get("puts", 0)
+    votes = calls + puts
+    if votes == 0:
+        return None, 0
+    wins = (calls if direction == "CALL" else puts) \
+        + mtg_wins_from_stats(st, direction)
     return wins / votes, votes
 
 
@@ -1205,11 +1420,17 @@ def annotate_validation(signals, val_stats_by_asset):
     the signal's hhmm IS its T minute in both cases. No voting
     days in the validation window -> `_val_wr` = the selection
     win rate (neutral: no recent evidence against the signal).
+    Fix 66: `_val_m1_wr` is the M1-ONLY validation win rate
+    (same definition, no MTG1 recoveries), with the same
+    neutral fallback to the signal's M1 selection win rate.
     Returns the same list (mutated in place)."""
     for s in signals:
         st = (val_stats_by_asset or {}).get(s["asset"], {}).get(s["hhmm"])
         wr, _votes = win_rate_from_stats(st, s["direction"])
         s["_val_wr"] = s.get("win_rate", 0.0) if wr is None else wr
+        m1_wr, _v = m1_win_rate_from_stats(st, s["direction"])
+        s["_val_m1_wr"] = (s.get("_m1_wr", s.get("win_rate", 0.0))
+                           if m1_wr is None else m1_wr)
     return signals
 
 

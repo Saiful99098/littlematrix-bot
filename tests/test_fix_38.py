@@ -214,13 +214,16 @@ def test_fix38_otc_unchanged():
             min_win_rate=0.72, apply_gap=False,
             n_days=len(sel_dates)))
     annotate_validation(all_signals, val_stats)
-    kept = cross_asset_filter(all_signals, min_win_rate=0.92,
-                              apply_dedupe=True, min_per_hour=0,
-                              floor_win_rate=0.72)
-    kept, _rem, dropped = handlers._filter_win_rate(
-        kept, 0.92, None, False, stats_by_asset=None,
+    # Fix 66: the two gates run BEFORE the ranking / dedupe /
+    # caps (mirroring the handler) — a gate-failing signal must
+    # not win a dedupe or cap slot over a gate-passing one.
+    gated, _rem, dropped = handlers._filter_win_rate(
+        all_signals, 0.92, None, False, stats_by_asset=None,
         val_floor=validation_floor(len(DATES_9)),
         return_dropped=True)
+    kept = cross_asset_filter(gated, min_win_rate=0.92,
+                              apply_dedupe=True, min_per_hour=0,
+                              floor_win_rate=0.72)
     # Fix 63: NO top-up — the dropped candidates stay dropped.
     expected = {(s["asset"].upper().replace("_OTC", "-OTC"), s["hhmm"])
                 for s in kept}
@@ -239,8 +242,15 @@ def test_fix38_filter_returns_dropped_with_true_wr():
         stats.get("AAA_otc", {}), "AAA_otc", "00:00", "02:59",
         mode="BLACKOUT", min_win_rate=0.72, n_days=9)
     assert sigs, "engine produced no signals"
-    kept = cross_asset_filter(sigs, min_win_rate=0.92, apply_dedupe=True,
+    kept = cross_asset_filter(sigs, min_win_rate=0.80, apply_dedupe=True,
                               min_per_hour=3, floor_win_rate=0.72)
+    # Fix 65: the cross filter used to run at 0.92, keeping only
+    # the win_rate-1.0 signals — whose MTG1 TRUE win% is also
+    # 1.0 (their one M1 loss recovered), so NOTHING was dropped
+    # and the test's premise broke. At 0.80 the 0.889 signals
+    # (forced, TRUE win% 8/9 when their loss does NOT recover)
+    # reach the filter, so drops happen again and the
+    # return_dropped=True behaviour is still exercised.
     kept2, _rem, dropped = handlers._filter_win_rate(
         kept, 0.92, None, True, stats_by_asset=stats,
         return_dropped=True)

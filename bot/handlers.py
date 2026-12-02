@@ -66,6 +66,7 @@ from .signal_engine import (
     load_json_candles,
     majority_vote,
     MIN_GAP_MINUTES,
+    _next_hhmm,
     normalize_candle,
     rsi,
     split_validation_dates,
@@ -2892,6 +2893,40 @@ async def _send_futures_chunks(editor, chat_id, context, texts, first_markup):
     return last_mid
 
 
+def _fix66_passes(sel_mtg, sel_m1, val_mtg, val_m1, min_wr,
+                  val_floor):
+    """Fix 66: the two-gate MTG1 selection check, in one place
+    for all three _filter_win_rate branches.
+
+    Selection (and, when val_floor is given, validation — the
+    same two gates in the validation window):
+      (a) direct winner — M1 win% >= typed% (selection) /
+          M1 validation >= val_floor (validation);
+      (b) recovery slot — MTG1 win% >= typed% (selection) /
+          MTG1 validation >= val_floor (validation) AND the
+          M1 win% >= the recovery floor max(typed% - 20, 60%)
+          in that window.
+    The M1 floor is the guard: a slot whose MTG1 win% is
+    inflated only by a forced/lucky neighbour minute (low M1
+    win%) is excluded, while a genuine recovery signal
+    (decent on M1, pushed over the line by MTG1) passes.
+    A slot passing neither gate is out. When val_floor is
+    None (no validation — live/sample mode, < 6 days) only
+    the selection gates apply. The recovery floor is rounded
+    to 2 decimals: 0.80 - 0.20 is 0.6000000000000001 in binary
+    floating point, which would wrongly exclude an exact-60%
+    M1 win rate at the boundary."""
+    rec_floor = round(max(min_wr - 0.20, 0.60), 2)
+    sel_ok = (sel_m1 >= min_wr
+              or (sel_mtg >= min_wr and sel_m1 >= rec_floor))
+    if not sel_ok:
+        return False
+    if val_floor is None:
+        return True
+    return (val_m1 >= val_floor
+            or (val_mtg >= val_floor and val_m1 >= rec_floor))
+
+
 def _filter_win_rate(signals, min_wr, days_data_by_asset=None,
                      is_bw=False, stats_by_asset=None,
                      return_dropped=False, val_floor=None,
@@ -2916,6 +2951,22 @@ def _filter_win_rate(signals, min_wr, days_data_by_asset=None,
     rate). `val_stats_by_asset` is accepted for call-site
     symmetry but the annotated value is authoritative. When
     val_floor is None the behaviour is exactly the old one.
+
+    Fix 66 (the owner, 2026-12-02) — hardened MTG1 selection:
+    Fix 65's MTG1-selected list realised only 76.6% because
+    the MTG1 win% is noisier (253 slots passed both gates vs
+    23 M1-only) and neighbour-inflated background slots
+    displaced TRUE minutes. Two gates now (see _fix66_passes):
+    (a) direct winner — M1 win% >= typed% AND M1 validation
+    >= val_floor; (b) recovery slot — MTG1 win% >= typed%
+    AND M1 win% >= max(typed% - 20, 60%), with the same M1
+    floor in validation. The M1 rates (`_m1_wr` selection,
+    `_val_m1_wr` validation) are annotated by the engines /
+    annotate_validation; a dict without them falls back to
+    the MTG1-aware rate (pre-Fix-66 behaviour). The BW stats
+    branch recomputes both rates from the aggregated counts
+    (as it already recomputed `_true_wr`); the BW raw branch
+    counts direct wins separately.
 
     OTC / Real Market: the engine's already-computed win_rate IS
     the Filter's win% — the majority vote over the selected days
@@ -2955,12 +3006,21 @@ def _filter_win_rate(signals, min_wr, days_data_by_asset=None,
     if not is_bw or (not days_data_by_asset and stats_by_asset is None):
         # Fix 61: the validation check rides on the annotated
         # `_val_wr` (missing -> neutral, validation = selection).
+        # Fix 66: the two-gate selection (see _fix66_passes) —
+        # direct winner or recovery slot, in both windows. The
+        # M1 rates (`_m1_wr` / `_val_m1_wr`) are annotated by
+        # the engines / annotate_validation; a dict without
+        # them falls back to the MTG1-aware rate, which is the
+        # pre-Fix-66 behaviour (gate (a) then decides alone).
         def _passes(s):
-            if s.get("win_rate", 0.0) < min_wr:
-                return False
-            if val_floor is not None:
-                return s.get("_val_wr", s.get("win_rate", 0.0)) >= val_floor
-            return True
+            return _fix66_passes(
+                s.get("win_rate", 0.0),
+                s.get("_m1_wr", s.get("win_rate", 0.0)),
+                s.get("_val_wr", s.get("win_rate", 0.0)),
+                s.get("_val_m1_wr",
+                      s.get("_val_wr",
+                            s.get("_m1_wr", s.get("win_rate", 0.0)))),
+                min_wr, val_floor)
         kept = [s for s in signals if _passes(s)]
         if not return_dropped:
             return kept, len(signals) - len(kept)
@@ -2972,28 +3032,46 @@ def _filter_win_rate(signals, min_wr, days_data_by_asset=None,
         return kept, len(dropped), dropped
     if stats_by_asset is not None:
         # Fix 33: win% from the aggregated T-minute (calls, puts).
+        # Fix 65: the TRUE win% is MTG1-aware — M1 wins in the
+        # direction PLUS MTG1 recoveries (an M1 loss whose next
+        # minute went the signal direction), read off the
+        # aggregated mtg_calls / mtg_puts.
         kept = []
         dropped = []
         for s in signals:
             st = stats_by_asset.get(s["asset"], {}).get(s["hhmm"])
             if not st:
                 s["_true_wr"] = 0.0
+                s["_m1_wr"] = 0.0
                 dropped.append(s)
                 continue
-            wins = (st["calls"] if s["direction"] == "CALL"
-                    else st["puts"])
+            m1_wins = (st["calls"] if s["direction"] == "CALL"
+                       else st["puts"])
+            mtg_wins = (st.get("mtg_calls", 0)
+                        if s["direction"] == "CALL"
+                        else st.get("mtg_puts", 0))
+            wins = m1_wins + mtg_wins
             votes = st["calls"] + st["puts"]
             if votes:
                 s["_true_wr"] = wins / votes
+                s["_m1_wr"] = m1_wins / votes
             else:
                 s["_true_wr"] = 0.0
+                s["_m1_wr"] = 0.0
             # Fix 61: validation TRUE win% (annotated `_val_wr`
             # from the validation window's stats); missing means
             # neutral (validation = selection true win%).
-            val_wr = s.get("_val_wr", s["_true_wr"])
-            sel_ok = bool(votes and wins / votes >= min_wr)
-            val_ok = val_floor is None or val_wr >= val_floor
-            if sel_ok and val_ok:
+            # Fix 66: the two-gate selection (see _fix66_passes)
+            # — `_val_m1_wr` is the annotated M1-only validation
+            # TRUE win% (missing -> the MTG1-aware `_val_wr`,
+            # then the M1 selection rate: the validation window
+            # is the better estimate than the selection window).
+            val_mtg = s.get("_val_wr", s["_true_wr"])
+            val_m1 = s.get("_val_m1_wr",
+                           s.get("_val_wr", s.get("_m1_wr", 0.0)))
+            if votes and _fix66_passes(s["_true_wr"], s["_m1_wr"],
+                                       val_mtg, val_m1,
+                                       min_wr, val_floor):
                 kept.append(s)
             else:
                 dropped.append(s)
@@ -3015,16 +3093,39 @@ def _filter_win_rate(signals, min_wr, days_data_by_asset=None,
     kept = []
     dropped = []
     for s in signals:
-        wins = votes = 0
-        for lookup in lookups.get(s["asset"], []):
+        wins = votes = m1_wins = 0
+        per_day = lookups.get(s["asset"], [])
+        # Fix 65: the TRUE win% is MTG1-aware — an M1 loss on a
+        # day is a win when that day's NEXT minute went the
+        # signal direction (the checker's MTG1 rule). A 23:59
+        # T candle's T+1 is the next day's 00:00 when that day
+        # is in the data; a missing or DOJI T+1 leaves the loss
+        # standing. Fix 66: `m1_wins` counts the direct wins
+        # only (no recoveries) — the two-gate selection needs
+        # both numbers.
+        for di, lookup in enumerate(per_day):
             d = lookup.get(s["hhmm"])
             if d is None or d == "DOJI":
                 continue
             votes += 1
             if d == s["direction"]:
                 wins += 1
+                m1_wins += 1
+            else:
+                nxt = _next_hhmm(s["hhmm"])
+                d1 = lookup.get(nxt) if nxt else None
+                if d1 is None and s["hhmm"] == "23:59" \
+                        and di + 1 < len(per_day):
+                    d1 = per_day[di + 1].get("00:00")
+                if d1 == s["direction"]:
+                    wins += 1
         s["_true_wr"] = (wins / votes) if votes else 0.0
-        if votes and wins / votes >= min_wr:
+        s["_m1_wr"] = (m1_wins / votes) if votes else 0.0
+        # Fix 66: the two-gate selection (no validation window
+        # on this raw path — live/sample mode never validates).
+        if votes and _fix66_passes(s["_true_wr"], s["_m1_wr"],
+                                   s["_true_wr"], s["_m1_wr"],
+                                   min_wr, None):
             kept.append(s)
         else:
             dropped.append(s)
@@ -3159,7 +3260,8 @@ def _relax_single_asset_validation(kept, dropped):
 
 
 def _compute_futures_text_db_in_thread(user_data, start, end,
-                                       database_url, sqlite_path):
+                                       database_url, sqlite_path,
+                                       progress=None):
     """Thread worker for the db-mode FS compute (Fix 27).
 
     Runs on a worker thread via asyncio.to_thread: it opens its OWN
@@ -3167,16 +3269,18 @@ def _compute_futures_text_db_in_thread(user_data, start, end,
     sqlite3 connections must not be shared across threads) and
     closes it when done. `database_url` / `sqlite_path` are copied
     from the singleton on the event loop, so this connects to the
-    exact same database."""
+    exact same database. `progress` (Fix 65) is the shared stage
+    dict the sync body writes into as stages complete."""
     db = candles_db.CandleDB(database_url=database_url,
                              sqlite_path=sqlite_path)
     try:
-        return _compute_futures_text_db_sync(user_data, start, end, db)
+        return _compute_futures_text_db_sync(user_data, start, end, db,
+                                             progress=progress)
     finally:
         db.close()
 
 
-async def _compute_futures_text_db(context, start, end):
+async def _compute_futures_text_db(context, start, end, progress=None):
     """FUTURES SIGNALS from the candle database (Render / db mode).
 
     Fix 27: the compute is synchronous DB + CPU work that used to
@@ -3190,8 +3294,9 @@ async def _compute_futures_text_db(context, start, end):
     ~1M candles of Python loops to run. Only a snapshot of this
     user's user_data crosses into the thread (lists copied, so the
     live dict can never be mutated under the compute); the
-    "Generating signals..." progress edits stay on the event loop
-    in the caller, before this starts."""
+    progress bar edits stay on the event loop in the caller, and
+    the worker thread only writes stage numbers into the shared
+    `progress` dict (Fix 65)."""
     snapshot = {k: (list(v) if isinstance(v, list) else v)
                 for k, v in context.user_data.items()}
     base = _db()
@@ -3201,15 +3306,20 @@ async def _compute_futures_text_db(context, start, end):
     async with _FS_SEMAPHORE:
         return await asyncio.to_thread(
             _compute_futures_text_db_in_thread, snapshot, start, end,
-            base.database_url, base.sqlite_path)
+            base.database_url, base.sqlite_path, progress)
 
 
-def _compute_futures_text_db_sync(user_data, start, end, db):
+def _compute_futures_text_db_sync(user_data, start, end, db,
+                                  progress=None):
     """Synchronous db-mode FS compute (worker-thread body).
 
     `user_data` is a per-user snapshot (never the live dict),
     `db` is a connection owned by this thread. No Telegram I/O
     here, no shared mutable state — safe to run off the loop.
+    `progress` (Fix 65) is the shared stage dict the caller
+    polls: this body writes 10% (start), 40% (query done), 70%
+    (validation done), 90% (ranking done), 100% (sending) into
+    it as stages complete.
 
     No Quotex login anywhere in this function — every candle comes
     from the DB (backfill + batch collector). Single asset:
@@ -3250,6 +3360,7 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
     # Fix 39: the BW market choice ("OTC" or "REAL"); None means
     # the OTC default (the pre-Fix-39 behaviour).
     bw_market = user_data.get("fs_bw_market")
+    _set_progress(progress, 10, "Reading database…")
 
     # Fix 24 (the owner, 2026-11-29): the multi-asset path
     # generates down to a floor (typed% - 20, at least 60%) so the
@@ -3325,6 +3436,7 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
         else:
             all_stats = db.get_minute_stats(db_assets, dates, start, end)
             val_stats = None
+        _set_progress(progress, 40, "Candles loaded")
         all_signals = []
         for a in db_assets:
             all_signals.extend(_gen(a, sel_dates if validation_on else dates,
@@ -3334,6 +3446,7 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
             # Fix 61: annotate the validation win rate before the
             # round-robin, so the ranking is validation-first.
             annotate_validation(all_signals, val_stats)
+            _set_progress(progress, 70, "Validation done")
         if not all_signals:
             return (f"{pe('cross')} No signals found after the filter.\n"
                     "Try another window, or wait for the next collection run.")
@@ -3348,12 +3461,18 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
         # of every hour being force-filled to exactly 3, which
         # looked artificially made. Validation (Fix 61) still
         # applies to every kept signal.
-        kept = cross_asset_filter(all_signals, min_win_rate=min_wr,
-                                  apply_dedupe=True, min_per_hour=0,
-                                  floor_win_rate=floor_wr)
-        # Fix 30: Backtest Lab filter win% check on top (after the
-        # filter, so the hour distribution is preserved).
-        # Sparse-hour fills below the typed % are dropped here.
+        # Fix 30: Backtest Lab filter win% check on top.
+        # Fix 66 (the owner, 2026-12-02): the two gates run
+        # BEFORE the ranking / dedupe / caps — a gate-failing
+        # signal must not win a dedupe slot (or a 6/hour cap
+        # slot) over a gate-passing one. Before Fix 66 the
+        # filter ran after cross_asset_filter, which was safe
+        # when the only gate was the MTG1-aware win% (every
+        # dedupe winner passed it); with the M1 floor a dedupe
+        # winner can fail the gates — on the BW fixture the
+        # T-1 neighbour minute (M1 validation 100%) won the
+        # dedupe over the TRUE T minute, then failed the M1
+        # floor, and the whole move vanished from the list.
         # Fix 33: the BW recomputation reads the aggregated
         # T-minute (calls, puts) instead of the raw days data.
         # Fix 63 (the owner, 2026-12-02): the Fix 38 / Fix 61
@@ -3362,21 +3481,27 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
         # Fix 61: validation is enforced here too (selection >=
         # typed% AND validation >= val_floor).
         if is_bw:
-            kept, _removed = _filter_win_rate(
-                kept, min_wr, None, is_bw, stats_by_asset=all_stats,
+            gated, _removed = _filter_win_rate(
+                all_signals, min_wr, None, is_bw,
+                stats_by_asset=all_stats,
                 val_floor=val_floor, val_stats_by_asset=val_stats)
         elif validation_on:
-            kept, _removed = _filter_win_rate(
-                kept, min_wr, None, is_bw, stats_by_asset=None,
+            gated, _removed = _filter_win_rate(
+                all_signals, min_wr, None, is_bw, stats_by_asset=None,
                 val_floor=val_floor)
         else:
-            kept, _removed = _filter_win_rate(
-                kept, min_wr, None, is_bw, stats_by_asset=None)
+            gated, _removed = _filter_win_rate(
+                all_signals, min_wr, None, is_bw, stats_by_asset=None)
+        kept = cross_asset_filter(gated, min_win_rate=min_wr,
+                                  apply_dedupe=True, min_per_hour=0,
+                                  floor_win_rate=floor_wr)
+        _set_progress(progress, 90, "Ranking done")
         if not kept:
             return (f"{pe('cross')} No signals found after the filter.\n"
                     "Try another window, or wait for the next collection run.")
         lines = [f"<code>{ln}</code>" for ln in
                  format_signals_list(kept, show_direction=not is_bw)]
+        _set_progress(progress, 100, "Sending…")
         return _join_futures_text(
             _futures_template_head(mode, date_dot, pct, bw_market), lines,
             _rules_footer(mode))
@@ -3404,8 +3529,10 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
             [asset], sel_dates, val_dates, start, end)
         sel_stats = sel_stats.get(asset, {})
         val_stats = val_stats.get(asset, {})
+        _set_progress(progress, 40, "Candles loaded")
         signals = _gen(asset, sel_dates, stats=sel_stats)
         annotate_validation(signals, {asset: val_stats})
+        _set_progress(progress, 70, "Validation done")
         signals, _removed, dropped = _filter_win_rate(
             signals, min_wr, None, is_bw,
             stats_by_asset={asset: sel_stats} if is_bw else None,
@@ -3414,10 +3541,12 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
     else:
         single_stats = db.get_minute_stats([asset], dates, start, end)
         single_stats = single_stats.get(asset, {})
+        _set_progress(progress, 40, "Candles loaded")
         signals = _gen(asset, dates, stats=single_stats)
         signals, _removed = _filter_win_rate(
             signals, min_wr, None, is_bw,
             stats_by_asset={asset: single_stats} if is_bw else None)
+    _set_progress(progress, 90, "Ranking done")
     lines = [f"<code>{ln}</code>" for ln in
              format_signals_list(signals, show_direction=not is_bw)]
     if not lines:
@@ -3434,12 +3563,13 @@ def _compute_futures_text_db_sync(user_data, start, end, db):
             except Exception:
                 pass
         return f"{pe('cross')} No signals found after the filter." + diag_text
+    _set_progress(progress, 100, "Sending…")
     return _join_futures_text(
         _futures_template_head(mode, date_dot, pct, bw_market), lines,
         _rules_footer(mode))
 
 
-async def _compute_futures_text(context, start, end):
+async def _compute_futures_text(context, start, end, progress=None):
     """Build the FUTURE SIGNALS result text (no Telegram UI here).
 
     Returns the full result text. Used by both the callback flow
@@ -3467,9 +3597,15 @@ async def _compute_futures_text(context, start, end):
                "WHITEOUT FS": "WHITEOUT"}.get(mode)
     # Fix 39: the BW market choice ("OTC" or "REAL").
     bw_market = context.user_data.get("fs_bw_market")
+    # Fix 65: the progress bar's first stage (the db branch
+    # re-sets the same 10% inside the worker thread).
+    _set_progress(progress, 10, "Reading database…"
+                  if config.DATA_MODE == "db"
+                  else "Connecting to Quotex…")
     # db mode: everything comes from the candle database (no login).
     if config.DATA_MODE == "db":
-        return await _compute_futures_text_db(context, start, end)
+        return await _compute_futures_text_db(context, start, end,
+                                              progress=progress)
 
     def _gen_one(a, day_cs, wr=None):
         if wr is None:
@@ -3522,6 +3658,7 @@ async def _compute_futures_text(context, start, end):
                 return f"{pe('cross')} {html.escape(str(exc))}"
             for a, sigs in results.items():
                 all_signals.extend(sigs or [])
+            _set_progress(progress, 50, "Candles loaded")
             if not all_signals:
                 detail = "; ".join(html.escape(str(f)) for f in failed[:3]) if failed else "No reason reported"
                 return (f"{pe('cross')} No data found for any asset.\n{detail}\n"
@@ -3538,11 +3675,13 @@ async def _compute_futures_text(context, start, end):
             # this is mostly a no-op here — it keeps behaviour
             # consistent with the db branch.
             kept, _removed = _filter_win_rate(kept, min_wr)
+            _set_progress(progress, 90, "Ranking done")
             if not kept:
                 return (f"{pe('cross')} No signals found after the filter.\n"
                         "Try another window, or wait for the next collection run.")
             lines = [f"<code>{ln}</code>" for ln in
                      format_signals_list(kept, show_direction=not is_bw)]
+            _set_progress(progress, 100, "Sending…")
             return _join_futures_text(
                 _futures_template_head(mode, date_dot, pct, bw_market), lines,
                 _rules_footer(mode))
@@ -3559,6 +3698,7 @@ async def _compute_futures_text(context, start, end):
     # Fix 30: Backtest Lab filter win% check on top (1-day live data has
     # win_rate 1.0, so mostly a no-op — consistent with db mode).
     signals, _removed = _filter_win_rate(signals, min_wr)
+    _set_progress(progress, 90, "Ranking done")
     lines = [f"<code>{ln}</code>" for ln in
              format_signals_list(signals, show_direction=not is_bw)]
     # If still 0, show diagnostics so the user can see WHY (not just "0").
@@ -3577,9 +3717,87 @@ async def _compute_futures_text(context, start, end):
             except Exception:
                 pass
         return f"{pe('cross')} No signals found after the filter." + diag_text
+    _set_progress(progress, 100, "Sending…")
     return _join_futures_text(
         _futures_template_head(mode, date_dot, pct, bw_market), lines,
         _rules_footer(mode))
+
+
+def fs_progress_bar(pct):
+    """Fix 65 — the FUTURES SIGNAL loading bar: 10 blocks + %.
+
+    Deliberately UNLIKE the Backtest Lab bar
+    (filters.progress_bar: one line, "Filtering... " + █/░
+    blocks): this one uses ▰/▱ blocks on their own line under
+    a FUTURES SIGNAL header, with the stage on a separate line
+    — so the two bars can never be confused."""
+    filled = max(0, min(10, int(pct / 10)))
+    return "▰" * filled + "▱" * (10 - filled) + f" {pct:.0f}%"
+
+
+def fs_progress_text(pct, stage, label, days, start, end):
+    """Fix 65 — the full FS progress message (one message,
+    edited in place as stages complete): header + bar +
+    stage line. `stage` is plain text ("Reading database…",
+    "Candles loaded", "Validation done", "Ranking done",
+    "Sending…")."""
+    return (f"{pe('diamond')} FUTURES SIGNAL\n"
+            f"{fs_progress_bar(pct)}\n"
+            f"{stage} {pe('chart')} {label} | {days} day(s) | "
+            f"{start}-{end}")
+
+
+def _set_progress(progress, pct, stage):
+    """Fix 65 — record one FS stage in the shared progress
+    dict (the worker thread writes it, the event loop reads
+    it — plain dict assignment, safe across the GIL). None
+    means no UI is listening (tests, refresh flows)."""
+    if progress is not None:
+        progress["pct"] = pct
+        progress["stage"] = stage
+
+
+async def _compute_futures_with_progress(context, start, end,
+                                         edit_text, label, days):
+    """Fix 65 — run _compute_futures_text while editing the SAME
+    message with the FS progress bar as stages complete (query
+    done 40%, validation done 70%, ranking done 90%, sending
+    100%). The compute runs in a worker thread (db mode) and
+    reports its stage into a shared `progress` dict; this loop
+    polls it on the event loop and edits the message — all
+    Telegram I/O stays on the loop, never in the thread.
+    `edit_text` is the message-edit callable
+    (query.edit_message_text / working.edit_text). Returns the
+    result text. Progress edits are cosmetic; a failed edit
+    never blocks the result. The old "Fetching candles..."
+    line is gone — the owner (2026-12-02) said it looks
+    pointless; the bar shows real stages instead."""
+    progress = {"pct": 0, "stage": "Starting…"}
+    task = asyncio.ensure_future(
+        _compute_futures_text(context, start, end, progress=progress))
+    last_shown = -1
+    while not task.done():
+        await asyncio.sleep(0.25)
+        pct = progress["pct"]
+        if pct != last_shown:
+            last_shown = pct
+            try:
+                await edit_text(
+                    fs_progress_text(pct, progress["stage"], label,
+                                     days, start, end),
+                    parse_mode="HTML")
+            except Exception:
+                pass
+    text = await task
+    if last_shown != 100:
+        try:
+            await edit_text(
+                fs_progress_text(100, "Sending…", label, days,
+                                 start, end),
+                parse_mode="HTML")
+        except Exception:
+            pass
+    return text
 
 
 async def _run_futures(query, context, start, end, animate=True):
@@ -3592,25 +3810,14 @@ async def _run_futures(query, context, start, end, animate=True):
     mode = context.user_data.get("fs_mode", "OTC FS")
     pct = context.user_data.get("fs_pct", 70)
     label = _fs_asset_label(asset)
-    step1 = ("Reading database..." if config.DATA_MODE == "db"
-             else "Connecting to Quotex...")
     if animate:
-        try:
-            await query.edit_message_text(
-                f"{pe('hourglass')} {step1} {pe('diamond')} {label} | {days} day(s) | {start}-{end}",
-                parse_mode="HTML")
-            await asyncio.sleep(0.5)
-            await query.edit_message_text(
-                f"{pe('refresh')} Fetching candles... {pe('chart')} {label} | {start}-{end}",
-                parse_mode="HTML")
-            await asyncio.sleep(0.5)
-            await query.edit_message_text(
-                f"{pe('lightning')} Generating signals... {pe('chart')} {label} | {start}-{end}",
-                parse_mode="HTML")
-            await asyncio.sleep(0.5)
-        except Exception:
-            pass  # progress edits are cosmetic; never block the result
-    text = await _compute_futures_text(context, start, end)
+        # Fix 65: the FS progress bar (unique ▰/▱ style, with %)
+        # edits the same message as stages complete — the old
+        # fake "Reading / Fetching / Generating" edits are gone.
+        text = await _compute_futures_with_progress(
+            context, start, end, query.edit_message_text, label, days)
+    else:
+        text = await _compute_futures_text(context, start, end)
     # Fix 22 (the owner, 2026-11-29): the full list is always
     # shown — split it across as many messages as it takes, never
     # cut with "+N more".
@@ -4533,24 +4740,20 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return  # keep the flow so the user can retry
         start, end = parsed
         context.user_data["flow"] = None
-        step1 = ("Reading database..." if config.DATA_MODE == "db"
-                 else "Connecting to Quotex...")
+        # Fix 65: the working message starts as the FS progress
+        # bar (unique ▰/▱ style, with %) and the helper edits it
+        # as stages complete — the old fake "Reading / Fetching /
+        # Generating" edits are gone.
+        _ct_asset = context.user_data.get("fs_asset", "USDMXN_otc")
+        _ct_label = _fs_asset_label(_ct_asset)
+        _ct_days = context.user_data.get("fs_days", 1)
         working = await update.message.reply_text(
-            f"{pe('hourglass')} {step1} {pe('diamond')} {start}-{end}",
+            fs_progress_text(0, "Starting…", _ct_label, _ct_days,
+                             start, end),
             parse_mode="HTML")
-        try:
-            await asyncio.sleep(0.5)
-            await working.edit_text(
-                f"{pe('refresh')} Fetching candles... {pe('chart')} {start}-{end}",
-                parse_mode="HTML")
-            await asyncio.sleep(0.5)
-            await working.edit_text(
-                f"{pe('lightning')} Generating signals... {pe('chart')} {start}-{end}",
-                parse_mode="HTML")
-            await asyncio.sleep(0.5)
-        except Exception:
-            pass
-        result = await _compute_futures_text(context, start, end)
+        result = await _compute_futures_with_progress(
+            context, start, end, working.edit_text, _ct_label,
+            _ct_days)
         # Fix 22 (the owner, 2026-11-29): the full list is always
         # shown — split it across as many messages as it takes.
         parts = split_message(result)

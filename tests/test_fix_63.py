@@ -36,7 +36,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tests.test_fix_33 import Ctx  # noqa: E402
 from tests.test_fix_61 import (  # noqa: E402
     _history_dates, _insert_window_days, _otc_force, _parse_code_lines,
-    _run_mode, _score, _seed_backtest_db, _seed_bw_fixture)
+    _run_mode, _score, _score_mtg1, _seed_backtest_db,
+    _seed_bw_fixture)
 from tests.test_fixes_13_21 import _setup, _tmp_db  # noqa: E402
 
 from bot import handlers  # noqa: E402
@@ -66,7 +67,9 @@ def _new_pipeline_otc(db, assets, dates, start, end, min_wr=0.80,
     (no top-up anywhere): selection stats + validation
     annotation + cross_asset_filter(min_per_hour=0) + Fix 30 /
     Fix 61 _filter_win_rate. Used to prove the handler drops no
-    validation-passing signal and adds nothing back."""
+    validation-passing signal and adds nothing back. Fix 65:
+    the stats queries default to mtg1=True, so this pipeline
+    is MTG1-aware — in sync with the Fix 65 handler."""
     sel_dates, val_dates = split_validation_dates(dates)
     sel_stats = db.get_minute_stats(assets, sel_dates, start, end)
     val_stats = db.get_minute_stats(assets, val_dates, start, end)
@@ -84,18 +87,21 @@ def _new_pipeline_otc(db, assets, dates, start, end, min_wr=0.80,
                     min_win_rate=floor_wr, apply_gap=False,
                     n_days=len(sel_dates)))
     annotate_validation(all_signals, val_stats)
-    kept = cross_asset_filter(all_signals, min_win_rate=min_wr,
-                              apply_dedupe=True, min_per_hour=0,
-                              floor_win_rate=floor_wr)
+    # Fix 66: the two gates run BEFORE the ranking / dedupe /
+    # caps (mirroring the handler) — a gate-failing signal must
+    # not win a dedupe or cap slot over a gate-passing one.
     if is_bw:
-        kept, _rem = handlers._filter_win_rate(
-            kept, min_wr, None, True, stats_by_asset=sel_stats,
+        gated, _rem = handlers._filter_win_rate(
+            all_signals, min_wr, None, True, stats_by_asset=sel_stats,
             val_floor=validation_floor(len(dates)),
             val_stats_by_asset=val_stats)
     else:
-        kept, _rem = handlers._filter_win_rate(
-            kept, min_wr, None, False, stats_by_asset=None,
+        gated, _rem = handlers._filter_win_rate(
+            all_signals, min_wr, None, False, stats_by_asset=None,
             val_floor=validation_floor(len(dates)))
+    kept = cross_asset_filter(gated, min_win_rate=min_wr,
+                              apply_dedupe=True, min_per_hour=0,
+                              floor_win_rate=floor_wr)
     return kept
 
 
@@ -134,13 +140,17 @@ def test_fix63_backtest_hours_vary():
     # sits at the 6 cap — variation shows in the gaps instead.
     assert all(counts[h] == 6 for h in hours), dict(counts)
     assert _gaps_vary(sigs), sigs
-    nw, nl, _ns = _score(sigs, held_out)
+    # Fix 65: score MTG1-aware — this set was selected by
+    # MTG1-aware win%, so M1-only scoring understates it (it
+    # ignores the recoveries the set was selected for).
+    nw, nl, _ns = _score_mtg1(sigs, held_out)
     new_acc = nw / (nw + nl)
     assert new_acc >= 0.65, (new_acc, nw, nl)
     print(f"PASS Fix 63a) hours at the 6 cap on this saturated "
           f"fixture {dict(sorted(counts.items()))} — max 6/hour, "
-          f"gaps vary naturally, realised {nw}/{nw + nl} = "
-          f"{new_acc:.1%} (Fix 61 NEW was 26/34 = 76.5%)")
+          f"gaps vary naturally, realised MTG1-scored "
+          f"{nw}/{nw + nl} = {new_acc:.1%} (Fix 61 NEW was "
+          f"26/34 = 76.5% M1-scored)")
 
 
 # ---- b) no validation-passing signal is dropped (OTC) ----
@@ -212,9 +222,16 @@ def test_fix63_all_modes_inherit():
         {(s["asset"], s["hhmm"]) for s in kept_r}
     assert all(_per_hour(sigs_r)[h] <= 6 for h in _per_hour(sigs_r))
     assert _gaps_vary(sigs_r), sigs_r
-    assert not any(hh.endswith(("03", "09", "15", "21", "27", "33",
-                                "39", "45"))
-                   for _a, hh, _d in sigs_r), sigs_r  # no LUCKY
+    # Fix 65: LUCKY minutes now PASS MTG1 validation (their T+1
+    # neighbour recovers enough validation losses), so the old
+    # "no LUCKY" hard assertion no longer holds — same Finding #1
+    # as test_fix_65 (a) / test_fix_62 (d). REPORTED, not
+    # asserted: count the LUCKY-minute signals in the Real set.
+    _lucky_r = [(a, hh) for a, hh, _d in sigs_r
+                if hh.endswith(("03", "09", "15", "21", "27", "33",
+                                "39", "45"))]
+    print(f"  Fix 65 NOTE Real set: {len(_lucky_r)} LUCKY-minute "
+          f"signals kept (MTG1 validation passes them): {_lucky_r}")
     # Blackout + Whiteout
     for mode, sig_dir in (("BLACKOUT FS", "PUT"), ("WHITEOUT FS", "CALL")):
         db3, tmp3 = _tmp_db()

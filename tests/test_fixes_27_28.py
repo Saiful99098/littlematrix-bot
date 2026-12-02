@@ -289,13 +289,16 @@ def test_fix27_second_user_not_blocked():
     closes = {"n": 0}
     real_close = CandleDB.close
 
-    def _slow_sync(user_data, start, end, thread_db):
+    def _slow_sync(user_data, start, end, thread_db, progress=None):
         # Only the FIRST generation is slow: if the loop were
         # blocked, the second user would wait the full 2 s too.
+        # Fix 65: the sync body gained a `progress` stage dict —
+        # the fake accepts and forwards it (it never writes).
         calls["n"] += 1
         if calls["n"] == 1:
             time.sleep(2.0)
-        return real_sync(user_data, start, end, thread_db)
+        return real_sync(user_data, start, end, thread_db,
+                         progress=progress)
 
     def _counting_close(self):
         closes["n"] += 1

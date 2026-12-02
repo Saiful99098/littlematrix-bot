@@ -114,7 +114,9 @@ def test_fix41_raw_engine_win_rate_matches_stats_engine():
     stats equivalence, Fix 33), and the direction still comes
     from the T-1 majority."""
     # 9 days: T-1 (09:59) CALL every day; T (10:00) CALL 2 days,
-    # PUT 7 days. WHITEOUT -> CALL, true win% 2/9.
+    # PUT 7 days. WHITEOUT -> CALL, MTG1-aware true win% 3/9
+    # (2 M1 wins + 1 recovery); BLACKOUT -> PUT, 9/9 (7 M1
+    # wins + 2 recoveries). Fix 65: the MTG1-aware win%.
     days = []
     for di in range(9):
         day = make_day("AAA_otc", DATES_9[di], seed=300 + di)
@@ -126,14 +128,18 @@ def test_fix41_raw_engine_win_rate_matches_stats_engine():
         min_win_rate=0.20)
     assert len(wo) == 1, wo
     assert wo[0]["direction"] == "CALL"
-    assert abs(wo[0]["win_rate"] - 2 / 9) < 1e-9, wo
+    # Fix 65: MTG1-aware — 2 M1 wins + 1 recovered loss
+    # (a PUT day whose T+1 10:01 went CALL) = 3/9, not 2/9.
+    assert abs(wo[0]["win_rate"] - 3 / 9) < 1e-9, wo
     assert wo[0]["t1_win_rate"] == 1.0
     bo = generate_prev_minute_signals(
         days, "AAA_otc", "10:00", "10:00", mode="BLACKOUT",
         min_win_rate=0.20)
     assert len(bo) == 1, bo
     assert bo[0]["direction"] == "PUT"
-    assert abs(bo[0]["win_rate"] - 7 / 9) < 1e-9, bo
+    # Fix 65: MTG1-aware — 7 M1 wins + BOTH CALL-day losses
+    # recovered (their T+1 10:01 went PUT) = 9/9 = 1.0.
+    assert abs(bo[0]["win_rate"] - 1.0) < 1e-9, bo
     # Stats engine on the same data gives the same win_rate.
     # (Fetch stats from 09:59 so the T-1 minute is included —
     # get_minute_stats only returns minutes inside [start, end].)
@@ -212,7 +218,9 @@ def _seed_good_bad(db, assets, dates, mode):
     minutes (T-1 unanimous 9/0, T matches 7/9 -> true win%
     0.78). Good: asset 0 at :05/:20, asset 1 at :12/:27. Bad:
     asset 0 at :35/:50, asset 1 at :42/:57. Returns
-    (good, bad) as sets of (asset, hhmm)."""
+    (good, bad) as sets of (asset, hhmm). Fix 65: the BAD
+    minutes' loss-day T+1 is forced opposite, so no MTG1
+    recovery lifts their true win% — it stays 0.78."""
     good_min = [["05", "20"], ["12", "27"]]
     bad_min = [["35", "50"], ["42", "57"]]
     good, bad = set(), set()
@@ -238,6 +246,21 @@ def _seed_good_bad(db, assets, dates, mode):
                     force_candle(day, t,
                                  sig if di < 7 else
                                  ("CALL" if sig == "PUT" else "PUT"))
+                    # Fix 65: on the two loss days (7-8) the NEXT
+                    # minute is forced to the OPPOSITE of the
+                    # signal direction, so the loss can NOT recover
+                    # via MTG1 — the BAD minute's MTG1 TRUE win%
+                    # stays 7/9 = 0.78 (below the 0.92 bar), and
+                    # its validation win% is 1/3 (below the 0.60
+                    # floor). Without this, the background T+1
+                    # recovered both losses and the BAD minute
+                    # scored MTG1 9/9 = 1.0 — indistinguishable
+                    # from GOOD, and the test's premise broke.
+                    if di >= 7:
+                        nxt = f"{hour}:{int(mm) + 1:02d}"
+                        force_candle(
+                            day, nxt,
+                            "CALL" if sig == "PUT" else "PUT")
                     bad.add((asset, t))
             db.insert_candles(asset, rows_from_raw(to_raw(day)))
     return good, bad
@@ -337,13 +360,16 @@ def test_fix41_otc_unchanged():
             min_win_rate=0.72, apply_gap=False,
             n_days=len(sel_dates)))
     annotate_validation(all_signals, val_stats)
-    kept = cross_asset_filter(all_signals, min_win_rate=0.92,
-                              apply_dedupe=True, min_per_hour=0,
-                              floor_win_rate=0.72)
-    kept, _rem, dropped = handlers._filter_win_rate(
-        kept, 0.92, None, False, stats_by_asset=None,
+    # Fix 66: the two gates run BEFORE the ranking / dedupe /
+    # caps (mirroring the handler) — a gate-failing signal must
+    # not win a dedupe or cap slot over a gate-passing one.
+    gated, _rem, dropped = handlers._filter_win_rate(
+        all_signals, 0.92, None, False, stats_by_asset=None,
         val_floor=validation_floor(len(DATES_9)),
         return_dropped=True)
+    kept = cross_asset_filter(gated, min_win_rate=0.92,
+                              apply_dedupe=True, min_per_hour=0,
+                              floor_win_rate=0.72)
     # Fix 63: NO top-up — the dropped candidates stay dropped.
     expected = {(s["asset"].upper().replace("_OTC", "-OTC"), s["hhmm"])
                 for s in kept}
@@ -352,7 +378,8 @@ def test_fix41_otc_unchanged():
                              sorted(got ^ expected)[:5])
     # And the OTC engine's win_rate is still the majority vote
     # (not a T-1 anything): a 6-day selection-stats minute
-    # reports calls/votes exactly.
+    # reports (direction wins + MTG1 recoveries)/votes exactly
+    # (Fix 65: the vote is MTG1-aware now).
     st = sel_stats[assets[0]]
     sigs = generate_futures_signals_from_stats(
         st, assets[0], "00:00", "23:00", min_win_rate=0.72,
@@ -361,7 +388,8 @@ def test_fix41_otc_unchanged():
         c = st[s["hhmm"]]["calls"] if s["direction"] == "CALL" \
             else st[s["hhmm"]]["puts"]
         v = st[s["hhmm"]]["calls"] + st[s["hhmm"]]["puts"]
-        assert abs(s["win_rate"] - c / v) < 1e-9, s
+        assert abs(s["win_rate"] - (c + s.get("mtg_wins", 0)) / v) \
+            < 1e-9, s
     print("PASS Fix 41d) OTC unchanged: e2e == independent pipeline, "
           "OTC win_rate still the majority vote")
 
