@@ -653,18 +653,25 @@ class CandleDB:
         # 2.92 s vs 2.28 s for the old 4-aggregate query — each
         # extra aggregate costs ~0.2 s here, ~0.6 s at 90
         # assets. So the selection counts are DERIVED, not
-        # aggregated: union SUMs (plain, no CASE) minus the
-        # validation SUMs (conditional) = selection — exact,
-        # because every row is either before or after the
-        # boundary (2.71 s vs 2.92 s for the naive form).
+        # aggregated: union SUMs minus the validation SUMs
+        # (conditional) = selection — exact, because every row
+        # is either before or after the boundary (2.71 s vs
+        # 2.92 s for the naive form). Fix 62 (the owner,
+        # 2026-12-02): the union SUMs MUST use the CASE WHEN
+        # form like get_minute_stats — the plain
+        # SUM(close > open) form worked on SQLite but Postgres
+        # rejects SUM() over a boolean ("function sum(boolean)
+        # does not exist") and FS generation failed live.
         full_day = (start == "00:00" and end == "23:59")
         hhmm_filter = "" if full_day else \
             f"AND {hhmm} BETWEEN ? AND ? "
         grouped = (
             "SELECT asset, "
             f"{hhmm} AS hhmm, "
-            "SUM(close > open) AS calls_union, "
-            "SUM(close < open) AS puts_union, "
+            "SUM(CASE WHEN close > open THEN 1 ELSE 0 END) "
+            "AS calls_union, "
+            "SUM(CASE WHEN close < open THEN 1 ELSE 0 END) "
+            "AS puts_union, "
             "SUM(CASE WHEN ts >= ? AND close > open THEN 1 ELSE 0 END) "
             "AS calls_val, "
             "SUM(CASE WHEN ts >= ? AND close < open THEN 1 ELSE 0 END) "
