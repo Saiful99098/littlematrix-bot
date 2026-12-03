@@ -246,16 +246,18 @@ def _ensure_premium_days_column():
 
 
 def _ensure_al_wl_columns():
-    """Add the all-time Auto Live win/loss columns to users
-    (Fix 68, My Status). Same tolerant pattern as matrix_coins:
-    a migration failure must never break the bot. Counting
-    starts with Fix 68 — users with older signals show 0/0."""
+    """Add the all-time Auto Live win/loss/draw columns to users
+    (Fix 68, My Status; Fix 69 adds al_draws). Same tolerant
+    pattern as matrix_coins: a migration failure must never break
+    the bot. Counting starts with Fix 68 — users with older
+    signals show 0/0/0."""
     try:
         if _backend() == "postgres":
             _execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS al_wins INTEGER NOT NULL DEFAULT 0")
             _execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS al_losses INTEGER NOT NULL DEFAULT 0")
+            _execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS al_draws INTEGER NOT NULL DEFAULT 0")
         else:
-            for _col in ("al_wins", "al_losses"):
+            for _col in ("al_wins", "al_losses", "al_draws"):
                 try:
                     _execute(f"ALTER TABLE users ADD COLUMN {_col} INTEGER NOT NULL DEFAULT 0")
                 except sqlite3.OperationalError as exc:
@@ -264,7 +266,7 @@ def _ensure_al_wl_columns():
     except Exception:
         import logging
         logging.getLogger("littlematrix.database").warning(
-            "al_wins/al_losses column migration failed", exc_info=True)
+            "al_wins/al_losses/al_draws column migration failed", exc_info=True)
 
 
 def _connect():
@@ -661,15 +663,19 @@ def get_coin_balance(telegram_id):
 
 def record_al_result(telegram_id, outcome):
     """Count one Auto Live result toward the user's all-time
-    win/loss (Fix 68, My Status). WIN / WIN_MTG1 = win, LOSS =
-    loss; DOJI and anything else is not counted — the same rule
-    as the Checker accuracy. Never raises; a DB error drops the
-    count rather than breaking the result flow."""
-    if outcome not in ("WIN", "WIN_MTG1", "LOSS"):
+    win/loss/draw (Fix 68, My Status; Fix 69 adds draws). WIN /
+    WIN_MTG1 = win, LOSS = loss, DOJI = draw (Fix 69 — the
+    reference profile shows three numbers: wins · losses ·
+    draws); anything else is not counted. Never raises; a DB
+    error drops the count rather than breaking the result flow."""
+    if outcome not in ("WIN", "WIN_MTG1", "LOSS", "DOJI"):
         return
     try:
         get_or_create_user(telegram_id)
-        col = "al_wins" if outcome in ("WIN", "WIN_MTG1") else "al_losses"
+        if outcome == "DOJI":
+            col = "al_draws"
+        else:
+            col = "al_wins" if outcome in ("WIN", "WIN_MTG1") else "al_losses"
         _execute(f"UPDATE users SET {col} = COALESCE({col}, 0) + 1 "
                  "WHERE telegram_id=?", (telegram_id,))
     except Exception:
@@ -677,20 +683,20 @@ def record_al_result(telegram_id, outcome):
 
 
 def get_al_wl(telegram_id):
-    """(wins, losses) — the user's all-time Auto Live results
-    (Fix 68, My Status). (0, 0) when nothing has been counted
-    yet: counting started with Fix 68, signals from before it
-    show 0."""
+    """(wins, losses, draws) — the user's all-time Auto Live
+    results (Fix 68, My Status; Fix 69 adds draws). (0, 0, 0)
+    when nothing has been counted yet: counting started with
+    Fix 68 (draws with Fix 69), signals from before it show 0."""
     get_or_create_user(telegram_id)
     try:
-        row = _execute("SELECT al_wins, al_losses FROM users "
+        row = _execute("SELECT al_wins, al_losses, al_draws FROM users "
                        "WHERE telegram_id=?",
                        (telegram_id,)).fetchone()
     except Exception:
-        return 0, 0
+        return 0, 0, 0
     if not row:
-        return 0, 0
-    return int(row[0] or 0), int(row[1] or 0)
+        return 0, 0, 0
+    return int(row[0] or 0), int(row[1] or 0), int(row[2] or 0)
 
 
 def add_coins(telegram_id, amount):

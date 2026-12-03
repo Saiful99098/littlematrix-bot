@@ -598,7 +598,9 @@ async def _auto_live_tick(bot, db, now_fn=None):
         # counts from now on (old signals show 0). Only the
         # USER's own result counts (sig["uid"]); the channel
         # copies banked below never count toward anyone's W/L.
-        # DOJI is not counted, like the Checker accuracy.
+        # Fix 69: DOJI counts as a draw (the reference profile
+        # shows wins · losses · draws); the Checker accuracy
+        # still excludes DOJI.
         try:
             if users_db is not None:
                 users_db.record_al_result(sig["uid"], outcome)
