@@ -107,6 +107,55 @@ CREATE TABLE IF NOT EXISTS payouts (
 );
 """
 
+# Fix 71 (the owner, 2026-12-03) — self-learning tables. The
+# nightly worker (bot/learning_worker.py) writes learned_scores;
+# the FS generator only READS it. fs_generated / auto_live_sent
+# are the feedback records the morning verifier checks against
+# DB candles (signals are NOT stored anywhere else today).
+# live_wins / live_votes on learned_scores accumulate the
+# morning-verified live outcomes per slot so the combined score
+# (60% live + 40% backtest) survives across runs. `verified`
+# on the generated/sent tables stops a row being counted twice.
+# The 60-day candle cleanup (Fix 71) NEVER deletes candles for
+# being losses — only bad slots' SCORE rows are dropped, never
+# candle rows (a losing candle inside 60 days always survives).
+SCHEMA_LEARNING = """
+CREATE TABLE IF NOT EXISTS learned_scores (
+    asset TEXT NOT NULL,
+    minute TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    setting TEXT NOT NULL,
+    m1_wr REAL NOT NULL,
+    mtg1_wr REAL NOT NULL,
+    score REAL NOT NULL,
+    sample_days INTEGER NOT NULL,
+    live_wins INTEGER NOT NULL DEFAULT 0,
+    live_votes INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (asset, minute, direction, setting)
+);
+CREATE INDEX IF NOT EXISTS idx_learned_scores_slot
+    ON learned_scores (asset, minute, direction);
+CREATE TABLE IF NOT EXISTS fs_generated (
+    gen_date TEXT NOT NULL,
+    asset TEXT NOT NULL,
+    minute TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    days INTEGER NOT NULL,
+    threshold INTEGER NOT NULL,
+    verified INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (gen_date, asset, minute, direction, days, threshold)
+);
+CREATE TABLE IF NOT EXISTS auto_live_sent (
+    sent_date TEXT NOT NULL,
+    asset TEXT NOT NULL,
+    minute TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    verified INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (sent_date, asset, minute, direction)
+);
+"""
+
 
 def utc_iso(dt):
     """Aware datetime -> 'YYYY-MM-DD HH:MM:SS' UTC string."""
@@ -271,10 +320,26 @@ class CandleDB:
             cur.execute(SCHEMA_CANDLES)
             cur.execute(SCHEMA_STATE)
             cur.execute(SCHEMA_PAYOUTS)
+            cur.execute(SCHEMA_LEARNING)
         else:
             cur.executescript(SCHEMA_CANDLES)
             cur.executescript(SCHEMA_STATE)
             cur.executescript(SCHEMA_PAYOUTS)
+            cur.executescript(SCHEMA_LEARNING)
+            conn.commit()
+        return self
+
+    def ensure_learning_tables(self):
+        """Create the Fix 71 learning tables if they are missing
+        (idempotent). The worker calls this at the start of every
+        run — the bot's init() already runs it at startup, but the
+        worker must not depend on the bot having deployed first."""
+        conn = self.connect()
+        cur = conn.cursor()
+        if self.backend == "postgres":
+            cur.execute(SCHEMA_LEARNING)
+        else:
+            cur.executescript(SCHEMA_LEARNING)
             conn.commit()
         return self
 
@@ -1026,6 +1091,244 @@ class CandleDB:
             "SELECT asset, payout_1m, is_open, updated_at FROM payouts "
             "ORDER BY payout_1m DESC NULLS LAST, asset")
         return [(row[0], row[1], bool(row[2]), row[3]) for row in cur.fetchall()]
+
+    # -- self-learning (Fix 71) ---------------------------------------
+    # All SQL here is Postgres-compatible by construction (the Fix
+    # 62 lesson): every SUM is SUM(CASE WHEN ... THEN 1 ELSE 0
+    # END), never SUM(boolean); ON CONFLICT upserts use the form
+    # both backends accept (see insert_candles). The FS lookup
+    # (get_learned_scores) is ONE indexed query — the 10-20 s
+    # generation budget must not grow a per-signal query.
+    def upsert_learned_scores(self, rows):
+        """Store learned score rows: dicts with asset, minute,
+        direction, setting, m1_wr, mtg1_wr, score, sample_days,
+        live_wins, live_votes, updated_at. On conflict the
+        backtest columns + score are replaced (the worker
+        recomputes them nightly) while live_wins/live_votes are
+        carried in the row itself, so feedback is never reset
+        by a re-learn. Returns the number of rows written."""
+        if not rows:
+            return 0
+        data = [(normalize_asset_name(r["asset"]), r["minute"],
+                 r["direction"], r["setting"], float(r["m1_wr"]),
+                 float(r["mtg1_wr"]), float(r["score"]),
+                 int(r["sample_days"]), int(r.get("live_wins", 0)),
+                 int(r.get("live_votes", 0)), r["updated_at"])
+                for r in rows]
+        sql = ("INSERT INTO learned_scores (asset, minute, direction, "
+               "setting, m1_wr, mtg1_wr, score, sample_days, live_wins, "
+               "live_votes, updated_at) VALUES "
+               "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+               "ON CONFLICT (asset, minute, direction, setting) DO UPDATE SET "
+               "m1_wr = EXCLUDED.m1_wr, mtg1_wr = EXCLUDED.mtg1_wr, "
+               "score = EXCLUDED.score, sample_days = EXCLUDED.sample_days, "
+               "live_wins = EXCLUDED.live_wins, "
+               "live_votes = EXCLUDED.live_votes, "
+               "updated_at = EXCLUDED.updated_at")
+        cur = self._executemany(sql, data)
+        return (cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0
+                else len(data))
+
+    def get_learned_scores(self, keys, settings):
+        """{(asset, minute, direction, setting): (score, m1_wr,
+        mtg1_wr, sample_days, live_wins, live_votes)} for the
+        given (asset, minute, direction) keys and setting keys.
+        ONE indexed query (idx_learned_scores_slot + PK). Empty
+        dict when nothing matches."""
+        if not keys or not settings:
+            return {}
+        placeholders_k = ",".join("(?, ?, ?)" for _ in keys)
+        placeholders_s = ",".join("?" for _ in settings)
+        params = [v for k in keys for v in k] + list(settings)
+        cur = self._execute(
+            "SELECT asset, minute, direction, setting, score, m1_wr, "
+            "mtg1_wr, sample_days, live_wins, live_votes "
+            "FROM learned_scores "
+            f"WHERE (asset, minute, direction) IN ({placeholders_k}) "
+            f"AND setting IN ({placeholders_s})",
+            tuple(params))
+        return {(a, m, d, s): (float(sc), float(m1), float(mt),
+                               int(sd), int(lw), int(lv))
+                for a, m, d, s, sc, m1, mt, sd, lw, lv in cur.fetchall()}
+
+    def get_learned_live(self, settings):
+        """{(asset, minute, direction, setting): (live_wins,
+        live_votes)} for the given setting keys. The nightly
+        learn loads this once per setting so a re-learn carries
+        the accumulated live feedback forward instead of
+        resetting it (the upsert replaces the row)."""
+        if not settings:
+            return {}
+        placeholders = ",".join("?" for _ in settings)
+        cur = self._execute(
+            "SELECT asset, minute, direction, setting, live_wins, "
+            "live_votes FROM learned_scores "
+            f"WHERE setting IN ({placeholders})",
+            tuple(settings))
+        return {(a, m, d, s): (int(lw), int(lv))
+                for a, m, d, s, lw, lv in cur.fetchall()}
+
+    def get_scores_for_slot(self, asset, minute, direction):
+        """All stored rows for one slot: {setting: (score, m1_wr,
+        mtg1_wr, sample_days, live_wins, live_votes)}. Used by
+        the morning feedback to update live accumulation."""
+        cur = self._execute(
+            "SELECT setting, score, m1_wr, mtg1_wr, sample_days, "
+            "live_wins, live_votes FROM learned_scores "
+            "WHERE asset = ? AND minute = ? AND direction = ?",
+            (normalize_asset_name(asset), minute, direction))
+        return {s: (float(sc), float(m1), float(mt), int(sd),
+                    int(lw), int(lv))
+                for s, sc, m1, mt, sd, lw, lv in cur.fetchall()}
+
+    def delete_learned_scores(self, asset, setting, keep_keys=None):
+        """Delete stored rows for one (asset, setting) EXCEPT the
+        (minute, direction) keys in keep_keys (set of tuples).
+        The nightly learn drops slots that stopped passing the
+        gates — scores only, never candles. Returns rows deleted.
+        keep_keys=None deletes every row for the asset+setting."""
+        params = [normalize_asset_name(asset), setting]
+        if keep_keys:
+            placeholders = ",".join("(?, ?)" for _ in keep_keys)
+            params.extend([v for k in sorted(keep_keys) for v in k])
+            sql = ("DELETE FROM learned_scores WHERE asset = ? "
+                   "AND setting = ? "
+                   f"AND (minute, direction) NOT IN ({placeholders})")
+        else:
+            sql = ("DELETE FROM learned_scores WHERE asset = ? "
+                   "AND setting = ?")
+        cur = self._execute(sql, tuple(params))
+        return cur.rowcount if cur.rowcount is not None else 0
+
+    def delete_learned_score(self, asset, minute, direction, setting):
+        """Delete one score row (a slot whose combined score fell
+        below its setting threshold after live feedback)."""
+        cur = self._execute(
+            "DELETE FROM learned_scores WHERE asset = ? AND minute = ? "
+            "AND direction = ? AND setting = ?",
+            (normalize_asset_name(asset), minute, direction, setting))
+        return cur.rowcount if cur.rowcount is not None else 0
+
+    def count_learned_slots(self):
+        """How many score rows are stored (Bot Status + the admin
+        'Learning complete' message)."""
+        cur = self._execute("SELECT COUNT(*) FROM learned_scores")
+        return cur.fetchone()[0]
+
+    def average_learned_score(self):
+        """Mean stored score, or None when the table is empty."""
+        cur = self._execute("SELECT AVG(score) FROM learned_scores")
+        row = cur.fetchone()
+        return float(row[0]) if row and row[0] is not None else None
+
+    def store_fs_generated(self, gen_date, rows):
+        """Record a generated FS list for the morning verifier:
+        rows are (asset, minute, direction, days, threshold).
+        Duplicates (same list generated twice) are ignored.
+        Returns rows written."""
+        if not rows:
+            return 0
+        data = [(normalize_asset_name(a), m, d, int(days), int(pct))
+                for a, m, d, days, pct in rows]
+        if self.backend == "postgres":
+            sql = ("INSERT INTO fs_generated (gen_date, asset, minute, "
+                   "direction, days, threshold) VALUES (?, ?, ?, ?, ?, ?) "
+                   "ON CONFLICT (gen_date, asset, minute, direction, days, "
+                   "threshold) DO NOTHING")
+        else:
+            sql = ("INSERT OR IGNORE INTO fs_generated (gen_date, asset, "
+                   "minute, direction, days, threshold) "
+                   "VALUES (?, ?, ?, ?, ?, ?)")
+        data = [(gen_date,) + r for r in data]
+        cur = self._executemany(sql, data)
+        return (cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0
+                else len(data))
+
+    def get_unverified_fs(self, gen_date):
+        """[(asset, minute, direction, days, threshold)] generated
+        on gen_date and not yet morning-verified."""
+        cur = self._execute(
+            "SELECT asset, minute, direction, days, threshold "
+            "FROM fs_generated WHERE gen_date = ? AND verified = 0",
+            (gen_date,))
+        return [(r[0], r[1], r[2], int(r[3]), int(r[4]))
+                for r in cur.fetchall()]
+
+    def mark_fs_verified(self, gen_date, keys):
+        """Mark fs_generated rows verified (keys are the full
+        (asset, minute, direction, days, threshold) tuples)."""
+        if not keys:
+            return 0
+        data = [(gen_date, a, m, d, days, pct)
+                for a, m, d, days, pct in keys]
+        cur = self._executemany(
+            "UPDATE fs_generated SET verified = 1 WHERE gen_date = ? "
+            "AND asset = ? AND minute = ? AND direction = ? "
+            "AND days = ? AND threshold = ?",
+            data)
+        return (cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0
+                else len(data))
+
+    def record_auto_live_sent(self, sent_date, asset, minute, direction):
+        """Record one sent Auto Live signal for the morning
+        verifier. Duplicates (same signal sent to several users /
+        channels) are ignored — one row per signal."""
+        if self.backend == "postgres":
+            sql = ("INSERT INTO auto_live_sent (sent_date, asset, minute, "
+                   "direction) VALUES (?, ?, ?, ?) "
+                   "ON CONFLICT (sent_date, asset, minute, direction) "
+                   "DO NOTHING")
+        else:
+            sql = ("INSERT OR IGNORE INTO auto_live_sent (sent_date, asset, "
+                   "minute, direction) VALUES (?, ?, ?, ?)")
+        cur = self._execute(
+            sql, (sent_date, normalize_asset_name(asset), minute, direction))
+        return (cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0
+                else 1)
+
+    def get_unverified_auto_live(self, sent_date):
+        """[(asset, minute, direction)] sent on sent_date and not
+        yet morning-verified."""
+        cur = self._execute(
+            "SELECT asset, minute, direction FROM auto_live_sent "
+            "WHERE sent_date = ? AND verified = 0",
+            (sent_date,))
+        return [(r[0], r[1], r[2]) for r in cur.fetchall()]
+
+    def mark_auto_live_verified(self, sent_date, keys):
+        """Mark auto_live_sent rows verified (keys are
+        (asset, minute, direction) tuples)."""
+        if not keys:
+            return 0
+        data = [(sent_date, a, m, d) for a, m, d in keys]
+        cur = self._executemany(
+            "UPDATE auto_live_sent SET verified = 1 WHERE sent_date = ? "
+            "AND asset = ? AND minute = ? AND direction = ?",
+            data)
+        return (cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0
+                else len(data))
+
+    def delete_old_candles(self, cutoff_utc_iso):
+        """Delete candles older than the cutoff (Fix 71: the DB
+        keeps only the recent 60 days). Returns rows deleted.
+        Deletes by AGE only — win and loss candles are deleted
+        alike when old, and NOTHING inside 60 days is touched,
+        so win% can never be faked by deleting losses."""
+        cur = self._execute(
+            "DELETE FROM candles WHERE ts < ?", (cutoff_utc_iso,))
+        return cur.rowcount if cur.rowcount is not None else 0
+
+    def prune_old_generated(self, cutoff_date):
+        """Delete fs_generated / auto_live_sent rows older than
+        the cutoff Dhaka date (their candles are gone too, so
+        they can never be verified). Returns rows deleted."""
+        total = 0
+        for table, col in (("fs_generated", "gen_date"),
+                           ("auto_live_sent", "sent_date")):
+            cur = self._execute(
+                f"DELETE FROM {table} WHERE {col} < ?", (cutoff_date,))
+            total += cur.rowcount if cur.rowcount is not None else 0
+        return total
 
     def _invalidate_assets_cache(self):
         """Drop this DB's get_assets() cache entry (Fix 45). Called

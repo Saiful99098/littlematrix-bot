@@ -425,6 +425,14 @@ async def _send_signal(bot, db, uid, asset, minute_key, direction, now,
     await _send_photo_or_text(bot, uid, png, caption, "signal")
     for chat_id in extra_chats:
         await _send_photo_or_text(bot, chat_id, png, caption, "signal")
+    # Fix 71: record the sent signal for the morning verifier
+    # (auto_live_sent) — best-effort, never breaks the send.
+    # Duplicates (same signal to many users / channels) are
+    # ignored by the store — one row per signal.
+    try:
+        db.record_auto_live_sent(minute_key[:10], asset, hhmm, direction)
+    except Exception as exc:
+        logger.info("auto live: record sent failed (ignored): %s", exc)
     logger.info("auto live: signal %s %s %s to %s",
                 asset, minute_key, direction, uid)
 

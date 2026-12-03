@@ -39,7 +39,7 @@ import logging
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import candles_db, config, quotex_client
+from . import candles_db, config, learning, quotex_client
 from .candles_db import DHAKA, normalize_asset_name, utc_iso
 
 logger = logging.getLogger("littlematrix.collector")
@@ -1533,6 +1533,14 @@ async def collector_loop(db=None, session_factory=None, sleep=None, bot=None):
     # --- every COLLECTOR_INTERVAL_SECONDS, forever ---
     while True:
         await sleep(interval)
+        # Fix 71: the "Learning complete" admin message — cheap
+        # (two state reads), sends EXACTLY ONCE per completed
+        # learning run, checked here (every 30 min) instead of
+        # on any per-message path. Never raises.
+        try:
+            await learning.check_and_notify_learning_complete(bot, db)
+        except Exception as exc:
+            logger.warning("collector: learning notify check failed: %s", exc)
         try:
             result = await _one_run()
         except Exception as exc:

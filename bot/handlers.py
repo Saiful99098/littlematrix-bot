@@ -26,6 +26,7 @@ import inspect
 import json
 import logging
 import re
+import time
 from datetime import datetime, timedelta, timezone
 
 logger = logging.getLogger("littlematrix.handlers")
@@ -34,7 +35,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
 from . import (auto_live, candles_db, collector, config, database,
-               live_stream, quotex_client, referral)
+               learning, live_stream, quotex_client, referral)
 from .chart import draw_candles_png, draw_trend_png
 from .checker import (build_lookup, check_signals, dot_date,
                       format_check_results, parse_checker_date,
@@ -359,12 +360,26 @@ def _status_usage_rows(user_id):
         return []
 
 
+def _status_box(inner):
+    """One My Status row as its own bordered bar (Fix 70): a
+    single <blockquote> around ONE row. Premium emoji DO render
+    inside <blockquote> (unlike <pre>, the Fix 68 lesson), so
+    every row's real pe() tag sits inside its own box."""
+    return f"<blockquote>{inner}</blockquote>"
+
+
 def _my_status_text(user_id, first_name=""):
-    """My Status as plain HTML text (Fix 69): a clean list, one
-    row per line — {premium emoji} <b>Label</b>: value. No <pre>,
-    no monospace, no box-drawing chars, no table borders. The
-    header names the user (Telegram first name, upper-cased like
-    the reference; the User ID when there is no name). All-time
+    """My Status as per-row blockquote bars (Fix 70): EACH row in
+    its OWN <blockquote>...</blockquote> — one bordered bar per
+    row, Brazilian screenshot style. Section headings ("MY
+    PROFILE — NAME", "TODAY'S USAGE") stay plain lines outside
+    the blocks. A single blockquote wrapping the whole message
+    is NOT used (rejected by the owner, 2026-12-03 09:02).
+    Every row's premium emoji is a REAL pe() <tg-emoji> tag
+    INSIDE its box — not one missed (the owner, 2026-12-03
+    09:05). Content = the Fix 69 rows, unchanged. The header
+    names the user (Telegram first name, upper-cased like the
+    reference; the User ID when there is no name). All-time
     shows THREE numbers (wins · losses · draws — Fix 69 adds the
     al_draws column, DOJI counted in the Auto Live hook). The
     admin sees NO usage section (existing rule). No 'Official
@@ -403,23 +418,24 @@ def _my_status_text(user_id, first_name=""):
     lines = [
         f"{pe('crown')}{pe('diamond')} MY PROFILE — {name}",
         "————————————————",
-        f"{pe('info')} <b>User ID</b>: {user_id}",
-        f"{pe('crown')} <b>Account Status</b>: "
-        f"{'PREMIUM' if premium else 'FREE'}",
-        f"{pe('star')} <b>Plan</b>: "
-        f"{'Premium — until ' + until if premium else 'Free'}",
-        f"{pe('chart')} <b>All-time</b>: ✅ {wins} · ❌ {losses} · ➖ {draws}",
-        f"{pe('up')} <b>Win rate</b>: {wr_text} {_win_rate_squares(pct or 0)}",
-        f"{pe('money')} <b>Bonus credits</b>: {coins}",
-        f"{pe('party')} <b>Referrals</b>: {joins}",
-        f"{pe('message')} <b>Contact</b>: @LittleMatrix",
+        _status_box(f"{pe('info')} <b>User ID</b>: {user_id}"),
+        _status_box(f"{pe('crown')} <b>Account Status</b>: "
+                    f"{'PREMIUM' if premium else 'FREE'}"),
+        _status_box(f"{pe('star')} <b>Plan</b>: "
+                    f"{'Premium — until ' + until if premium else 'Free'}"),
+        _status_box(f"{pe('chart')} <b>All-time</b>: ✅ {wins} · ❌ {losses} · ➖ {draws}"),
+        _status_box(f"{pe('up')} <b>Win rate</b>: {wr_text} {_win_rate_squares(pct or 0)}"),
+        _status_box(f"{pe('money')} <b>Bonus credits</b>: {coins}"),
+        _status_box(f"{pe('party')} <b>Referrals</b>: {joins}"),
+        _status_box(f"{pe('message')} <b>Contact</b>: @LittleMatrix"),
     ]
     usage_rows = _status_usage_rows(user_id)
     if usage_rows:
         lines.append("")
         lines.append(f"{pe('chart')} <b>TODAY'S USAGE</b>")
         for emoji_key, label, value in usage_rows:
-            lines.append(f"{pe(emoji_key)} <b>{label}</b>: {value}")
+            lines.append(_status_box(
+                f"{pe(emoji_key)} <b>{label}</b>: {value}"))
     return "\n".join(lines)
 
 
@@ -514,6 +530,13 @@ def _admin_dashboard_keyboard(stats):
         premium_on = _db().get_state(_BOT_ON_PREMIUM_KEY, "1") != "0"
     except Exception:
         premium_on = True
+    # Fix 71: the Learning toggle — OFF makes FS ignore the
+    # learned scores and run the old logic (the admin's revert
+    # switch). Default ON.
+    try:
+        learn_on = learning.is_learning_enabled(_db())
+    except Exception:
+        learn_on = True
     return InlineKeyboardMarkup([
         [_btn(f"Total Users: {stats['total']}", "admin_stat_noop", icon="info"),
          _btn(f"Online Now: {stats['online']}", "admin_stat_noop", icon="green")],
@@ -526,6 +549,8 @@ def _admin_dashboard_keyboard(stats):
         [_btn(f"Bot ON for Premium Users: {'ON' if premium_on else 'OFF'}",
               "admin_bot_premium",
               icon="toggle_on" if premium_on else "toggle_off")],
+        [_btn(f"Learning: {'ON' if learn_on else 'OFF'}",
+              "admin_learning", icon="toggle_on" if learn_on else "toggle_off")],
         [_btn("Back to Menu", "menu_main", icon="back")]])
 
 
@@ -1683,6 +1708,58 @@ async def _rerender_fs_picker(query, context, warn=False):
     await query.edit_message_text(text, reply_markup=kb, parse_mode="HTML")
 
 
+# Fix 71 (the owner, 2026-12-03): the 4 FS mode buttons (OTC /
+# BLACKOUT / WHITEOUT / REAL MARKET FS) felt slow. NOT because
+# the callback was unanswered — menu_callback answers FIRST —
+# but because _show_fs_asset_picker ran the sync
+# _db().get_assets() (a full DISTINCT scan, plus a possible
+# reconnect) directly on the event loop before the picker could
+# render, and the live stream / collector inserts invalidate the
+# 60 s get_assets cache constantly, so mode clicks paid the full
+# scan almost every time. The picker now renders from this small
+# in-memory asset-list cache: a fresh cache renders instantly; a
+# stale cache ALSO renders instantly and a background refresh
+# (own DB connection, the Fix 27 pattern — never the shared
+# singleton from a thread) refills it, so the next click sees
+# fresh assets. Only the very first click after startup (empty
+# cache) waits for one fetch — there is no list to render
+# without it. Asset / days / % / Generate buttons are NOT
+# touched (the owner, 2026-12-03 10:05 — 4 mode buttons only).
+_FS_ASSETS_CACHE = {"at": 0.0, "assets": None, "refreshing": False}
+_FS_ASSETS_CACHE_TTL = 60.0
+
+
+def _fetch_fs_assets(database_url, sqlite_path):
+    """Sync asset-list fetch on its OWN CandleDB connection
+    (Fix 27 pattern — psycopg2 / sqlite3 connections must not
+    be shared across threads). Runs inside asyncio.to_thread."""
+    db = candles_db.CandleDB(database_url=database_url,
+                             sqlite_path=sqlite_path)
+    try:
+        return db.get_assets()
+    finally:
+        db.close()
+
+
+async def _refresh_fs_assets_cache():
+    """Background refill of the FS asset-list cache. Never
+    raises — a failed refresh leaves the stale list in place
+    and the next click retries it."""
+    if _FS_ASSETS_CACHE["refreshing"]:
+        return
+    _FS_ASSETS_CACHE["refreshing"] = True
+    try:
+        base = _db()
+        assets = await asyncio.to_thread(
+            _fetch_fs_assets, base.database_url, base.sqlite_path)
+        _FS_ASSETS_CACHE["assets"] = assets
+        _FS_ASSETS_CACHE["at"] = time.monotonic()
+    except Exception as exc:
+        logger.info("fs asset cache refresh failed: %s", exc)
+    finally:
+        _FS_ASSETS_CACHE["refreshing"] = False
+
+
 async def _show_fs_asset_picker(query, context, mode):
     """Show the futures asset picker for `mode` (db or live).
 
@@ -1694,7 +1771,24 @@ async def _show_fs_asset_picker(query, context, mode):
     # login here. If the backfill has not finished yet, the DB
     # may be empty; the picker then shows a message instead.
     if config.DATA_MODE == "db":
-        db_assets = _db().get_assets()
+        # Fix 71: render from the asset-list cache — the picker
+        # appears immediately after the mode click, with NO heavy
+        # work on the event loop at click time. A stale cache
+        # renders now and refills in the background; only an empty
+        # cache (first click after startup) waits for one fetch.
+        cached = _FS_ASSETS_CACHE["assets"]
+        fresh = (cached is not None
+                 and time.monotonic() - _FS_ASSETS_CACHE["at"]
+                 < _FS_ASSETS_CACHE_TTL)
+        if cached is None:
+            base = _db()
+            cached = await asyncio.to_thread(
+                _fetch_fs_assets, base.database_url, base.sqlite_path)
+            _FS_ASSETS_CACHE["assets"] = cached
+            _FS_ASSETS_CACHE["at"] = time.monotonic()
+        elif not fresh:
+            asyncio.create_task(_refresh_fs_assets_cache())
+        db_assets = cached
         assets = _filter_assets_by_mode(db_assets, mode, bw_market)
         if assets:
             live = False
@@ -1890,7 +1984,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # gate-blocked tap stops the loop.
     if data not in ("menu_admin", "admin_stat_noop", "admin_fill_gaps",
                     "admin_catch_up",
-                    "admin_bot_free", "admin_bot_premium"):
+                    "admin_bot_free", "admin_bot_premium", "admin_learning"):
         _cancel_admin_dash(user.id)
     # The Live Payouts and AI Signal refresh loops stop on ANY other
     # tap (they have no exempt buttons of their own — their Refresh
@@ -2118,14 +2212,27 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             lambda _t: _CATCH_UP_TASK.pop(user.id, None))
         return
 
-    if data in ("admin_bot_free", "admin_bot_premium"):
-        # Bot ON/OFF per tier (the owner, 2026-11-28): flip the
-        # switch in the candle DB state, then re-render the
-        # dashboard so the toggle shows the new state.
+    if data in ("admin_bot_free", "admin_bot_premium", "admin_learning"):
+        # Bot ON/OFF per tier (the owner, 2026-11-28) and the
+        # Fix 71 Learning toggle (the owner, 2026-12-03): flip
+        # the switch in the candle DB state, then re-render the
+        # dashboard so the toggle shows the new state. Learning
+        # OFF = FS ignores the learned scores and runs the old
+        # Fix 61/65/66 logic (the admin's revert switch).
         if not _is_admin(user.id):
             await query.edit_message_text(
                 "Only the owner can change this.",
                 reply_markup=back_keyboard(), parse_mode="HTML")
+            return
+        if data == "admin_learning":
+            try:
+                current = _db().get_state(learning.KEY_ENABLED, "true")
+                _db().set_state(
+                    learning.KEY_ENABLED,
+                    "false" if current != "false" else "true")
+            except Exception:
+                pass
+            await _run_admin_dashboard(query, context, user.id)
             return
         key = (_BOT_ON_FREE_KEY if data == "admin_bot_free"
                else _BOT_ON_PREMIUM_KEY)
@@ -3397,6 +3504,53 @@ def _relax_single_asset_validation(kept, dropped):
     return relaxed or list(dropped)
 
 
+def _learn_annotate(signals, db, days, pct):
+    """Fix 71: stamp learned-score boost keys onto FS signals so
+    cross_asset_filter ranks learned slots first. `_learn_boost`
+    1 = the nightly worker stored a score for this (asset,
+    minute, direction) at the resolved setting; 0 = unlearned
+    (ranks exactly as before). `_learn_score` is the stored
+    score (tiebreak inside the learned group). One indexed query
+    via learning.learned_scores_for; a no-op (no keys stamped)
+    when learning is not active or nothing matches — so flag OFF
+    runs the OLD logic with zero change. Never raises. The
+    single-asset path has no ranking step (its list is
+    time-ordered), so it is NOT annotated — the boost applies
+    to the multi-asset path only."""
+    if not signals:
+        return
+    try:
+        scores = learning.learned_scores_for(db, signals, days, pct)
+    except Exception:
+        return
+    for s in signals:
+        key = (s.get("asset"), s.get("hhmm"), s.get("direction"))
+        score = scores.get(key)
+        s["_learn_boost"] = 1 if score is not None else 0
+        s["_learn_score"] = score if score is not None else 0.0
+
+
+def _store_fs_generated_list(db, signals, gen_date, days, pct):
+    """Fix 71: record a generated FS list for the morning
+    verifier (fs_generated table). Best-effort — never raises,
+    so a storage failure can never break the signal reply. BW
+    signals carry their derived T-1 direction in the dict even
+    though the printed line hides it, so they verify like any
+    other signal. The live/sample path (not db mode) does NOT
+    store — production runs db mode; the verifier covers the
+    db path."""
+    if not signals:
+        return
+    try:
+        rows = [(s["asset"], s["hhmm"], s["direction"], days, pct)
+                for s in signals
+                if s.get("asset") and s.get("hhmm") and s.get("direction")]
+        if rows:
+            db.store_fs_generated(gen_date, rows)
+    except Exception as exc:
+        logger.info("fs_generated store failed (ignored): %s", exc)
+
+
 def _compute_futures_text_db_in_thread(user_data, start, end,
                                        database_url, sqlite_path,
                                        progress=None):
@@ -3630,6 +3784,12 @@ def _compute_futures_text_db_sync(user_data, start, end, db,
         else:
             gated, _removed = _filter_win_rate(
                 all_signals, min_wr, None, is_bw, stats_by_asset=None)
+        # Fix 71: learned-score boost — when learning is active,
+        # slots the worker stored rank first (boost 1, stored
+        # score as the tiebreak); unlearned slots keep boost 0
+        # and rank exactly as before. One indexed query, never
+        # per-signal; flag OFF is a no-op (old logic untouched).
+        _learn_annotate(gated, db, days, pct)
         kept = cross_asset_filter(gated, min_win_rate=min_wr,
                                   apply_dedupe=True, min_per_hour=0,
                                   floor_win_rate=floor_wr)
@@ -3637,6 +3797,10 @@ def _compute_futures_text_db_sync(user_data, start, end, db,
         if not kept:
             return (f"{pe('cross')} No signals found after the filter.\n"
                     "Try another window, or wait for the next collection run.")
+        # Fix 71: record the generated list for the morning
+        # verifier (live feedback) — best-effort, never breaks
+        # the reply.
+        _store_fs_generated_list(db, kept, today, days, pct)
         lines = [f"<code>{ln}</code>" for ln in
                  format_signals_list(kept, show_direction=not is_bw)]
         _set_progress(progress, 100, "Sending…")
@@ -3701,6 +3865,9 @@ def _compute_futures_text_db_sync(user_data, start, end, db,
             except Exception:
                 pass
         return f"{pe('cross')} No signals found after the filter." + diag_text
+    # Fix 71: record the generated list for the morning verifier
+    # (live feedback) — best-effort, never breaks the reply.
+    _store_fs_generated_list(db, signals, today, days, pct)
     _set_progress(progress, 100, "Sending…")
     return _join_futures_text(
         _futures_template_head(mode, date_dot, pct, bw_market), lines,
@@ -4362,11 +4529,24 @@ async def _run_bot_status(query, context=None):
     resumed_line = (", ".join(f"{display_asset(a)} ({t})"
                               for a, t in resumed)
                     or "none")
+    # Fix 71: last learning run + how many slots learned (or
+    # "not run yet" before the first nightly run). Cheap state
+    # reads on an already-DB-backed screen.
+    try:
+        _ready, _enabled, _last_run, _slots = learning.learning_status(_db())
+        if _last_run:
+            learn_line = (f"last run {_last_run}, {_slots} slots learned"
+                          + ("" if _enabled else " (OFF — admin toggle)"))
+        else:
+            learn_line = "not run yet"
+    except Exception:
+        learn_line = "—"
     text = (f"{pe('green')}{pe('diamond')} BLUE FISH PRIME • BOT STATUS {pe('sparkle')}\n{DIVIDER}\n"
             f"Mode: {mode_text}\n"
             f"Database: {db_text}\n"
             f"Days in DB: {dates_text}\n"
             f"Candles per asset:\n{per_asset}\n"
+            f"Learning: {learn_line}\n"
             f"Last collection: {s['last_collection'] or '—'}\n"
             f"Next collection: {s['next_collection'] or '—'}\n"
             f"Quotex session: {html.escape(str(s['quotex_session']))}\n"

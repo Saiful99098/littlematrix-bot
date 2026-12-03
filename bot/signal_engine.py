@@ -906,13 +906,21 @@ def cross_asset_filter(all_signals, max_per_hour=6, max_total=12,
     # TRUE minutes (M1 validation ~95%). Without `_val_m1_wr`
     # the fallback is the M1 selection rate `_m1_wr`, then the
     # MTG1-aware win_rate — so hand-built dicts keep working.
-    pool.sort(key=lambda s: (-s.get("_val_m1_wr",
+    pool.sort(key=lambda s: (-s.get("_learn_boost", 0),
+                             -s.get("_learn_score", 0.0),
+                             -s.get("_val_m1_wr",
                                     s.get("_m1_wr",
                                           s.get("win_rate", 0.0))),
                              -s.get("_val_wr", s.get("win_rate", 0.0)),
                              -s.get("_m1_wr", s.get("win_rate", 0.0)),
                              -s.get("strength", 0.0),
                              s["hhmm"], s["asset"]))
+    # Fix 71: the two prepended keys are the learned-score
+    # boost — slots the nightly worker stored (boost 1) rank
+    # before unlearned slots (boost 0), with the stored score
+    # as the tiebreak inside the learned group. Signals without
+    # the keys (learning OFF, or any caller that never stamps
+    # them) get 0 / 0.0, so the order is exactly as before.
     kept = []
     per_hour = {}
     per_2h = {}
