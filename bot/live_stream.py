@@ -371,6 +371,13 @@ async def _tail_fill_attempt(db, session, todo, spans):
     return total
 
 
+# Fix 80 (the owner, 2026-12-03): how late a tick may still
+# update a tick-built candle — 10 minutes. A tick for a minute
+# built longer ago than this is still skipped; the 30-min batch
+# remains the backstop for those.
+_LATE_TICK_WINDOW_SECONDS = 600
+
+
 def _store_tick_candles(db, ticks, period, buckets, built_until, now_s):
     """Build 1-minute candles from live price ticks and store the
     minutes that have closed.
@@ -407,6 +414,24 @@ def _store_tick_candles(db, ticks, period, buckets, built_until, now_s):
                 newest_ts = ts
             minute = int(ts // period * period)
             if minute <= built_until.get(asset, -1):
+                # Fix 80: a late tick for a RECENTLY-built minute
+                # updates the tick-built candle instead of being
+                # dropped (the proven 21:15 NZDCHF-OTC case: the
+                # stored close missed the final uptick by 1 tick
+                # and the candle read RED while the market was
+                # GREEN). Only minutes built within the last 10
+                # min are updated; older ticks are still skipped
+                # and the batch remains the backstop. The update
+                # itself only touches rows whose source is
+                # 'tick' — a batch row is never overwritten.
+                # Best-effort: a failure never breaks the loop.
+                if minute >= cur_min - _LATE_TICK_WINDOW_SECONDS:
+                    try:
+                        db.update_tick_candle(asset, minute, price)
+                    except Exception as exc:
+                        logger.warning(
+                            "live stream: late-tick update failed "
+                            "for %s: %s", asset, exc)
                 continue
             process_tick([asset, ts, price, 0], period, asset_buckets)
         for minute in sorted(asset_buckets):
@@ -417,7 +442,9 @@ def _store_tick_candles(db, ticks, period, buckets, built_until, now_s):
                    "open": candle["open"], "high": candle["high"],
                    "low": candle["low"], "close": candle["close"]}
             try:
-                n = db.insert_candles(asset, [row])
+                # Fix 80: tick-built rows are stamped src='tick'
+                # so a late tick may update them — and only them.
+                n = db.insert_candles(asset, [row], source="tick")
             except Exception as exc:
                 logger.warning("live stream: tick insert failed for %s: %s",
                                asset, exc)

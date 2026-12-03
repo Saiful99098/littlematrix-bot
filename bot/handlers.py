@@ -977,6 +977,29 @@ def _checker_payout_losses(results):
     return losses
 
 
+def _payout_map_for_losses(db, losses, loss_date):
+    """Fix 79: {(asset, hhmm, expected): payout} for a SHOW
+    PAYOUT list — each payout is the snapshot NEAREST the
+    loss's OWN HH:MM on loss_date (get_payout_at, +/-30 min),
+    NEVER the payout live at check time (the Fix 77 bug: a
+    morning 00:18 loss showed the 9 PM payout). This is the
+    SINGLE source of truth for the displayed payout: the
+    stored `payout` column on checker rows is NULL from this
+    fix on (see _store_checker_results), so the two can never
+    disagree again. Missing snapshot -> None, which
+    _format_payout_list prints as '—' in the same column."""
+    payouts = {}
+    for loss in losses:
+        key = (candles_db.normalize_asset_name(loss["asset"]),
+               loss["hhmm"], loss.get("expected"))
+        try:
+            payouts[key] = db.get_payout_at(loss["asset"], loss_date,
+                                            loss["hhmm"])
+        except Exception:
+            payouts[key] = None
+    return payouts
+
+
 def _format_payout_list(losses, payouts):
     """Fix 77: the SHOW PAYOUT text (mockup layout). Title +
     one monospace line per loss: red premium ❌ OUTSIDE the
@@ -988,7 +1011,8 @@ def _format_payout_list(losses, payouts):
     wraps (lines are ~31 chars max). BW lines print with NO
     direction. Missing payout -> '—' in the same column, NEVER
     a made-up number. `payouts` maps (asset, hhmm, direction)
-    -> payout % (see get_stored_payouts)."""
+    -> payout % (Fix 79: built by _payout_map_for_losses from
+    the timestamped snapshots nearest each loss's own HH:MM)."""
     prefixes = []
     for loss in losses:
         prefix = f"{loss['asset']},{loss['hhmm']} M1"
@@ -2611,12 +2635,15 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 chat_id=chat_id, photo=png, caption=caption)
         return
     if data == "checker_show_payout":
-        # Fix 77: SHOW PAYOUT — only this list's LOSS signals,
-        # each with the payout stored at check time. A loss with
-        # no stored payout shows '—' in the same column, never a
-        # made-up number. Sent as new message(s) — the result
-        # message stays untouched; split_message cuts at line
-        # boundaries so no <code> line is ever broken.
+        # Fix 79: SHOW PAYOUT — only this list's LOSS signals,
+        # each with the payout of ITS OWN time: the snapshot
+        # nearest the loss's HH:MM on that date (see
+        # _payout_map_for_losses — +/-30 min window). A loss
+        # with no snapshot that close shows '—' in the same
+        # column, never a made-up number. Sent as new
+        # message(s) — the result message stays untouched;
+        # split_message cuts at line boundaries so no <code>
+        # line is ever broken.
         losses = context.user_data.get("checker_payout_losses", [])
         loss_date = context.user_data.get("checker_loss_date")
         if not losses or not loss_date:
@@ -2624,7 +2651,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         await query.answer()
         try:
-            payouts = _db().get_stored_payouts(loss_date, "checker")
+            payouts = _payout_map_for_losses(_db(), losses, loss_date)
         except Exception:
             payouts = {}
         for part in split_message(
@@ -3756,7 +3783,6 @@ def _store_checker_results(db, results, check_date):
     if not results:
         return
     try:
-        payouts = _live_payouts(db)
         rows = []
         for r in results:
             direction = r.get("direction") or r.get("_expected")
@@ -3774,11 +3800,16 @@ def _store_checker_results(db, results, check_date):
                 mtg1 = r.get("mtg1")
                 mtg1_win = (1 if mtg1 == "WIN"
                             else (0 if mtg1 is not None else None))
-            # Fix 77: payout live at check time, 7th element.
+            # Fix 79: payout is NOT stored here — the payout
+            # live at check time is the WRONG payout for a
+            # morning signal (the Fix 77 bug: a 00:18 loss
+            # showed the 9 PM payout). The stored `payout`
+            # column stays (do not drop it) but Checker rows
+            # carry NULL; the display looks the loss-TIME
+            # payout up from payout_snapshots — the single
+            # source of truth — so the two can never disagree.
             rows.append((r["asset"], r["hhmm"], direction, "checker",
-                         m1_win, mtg1_win,
-                         payouts.get(candles_db.normalize_asset_name(
-                             r["asset"]))))
+                         m1_win, mtg1_win, None))
         if rows:
             db.store_checker_backtest_checked(check_date, rows)
     except Exception as exc:
@@ -3804,7 +3835,6 @@ def _store_backtest_lines(db, lines, today, mode):
         return
     try:
         mode = (mode or "OTC").upper()
-        payouts = _live_payouts(db)
         rows = []
         for line in lines:
             direction = line.get("direction")
@@ -3819,11 +3849,13 @@ def _store_backtest_lines(db, lines, today, mode):
                     direction = t1
             if not direction or direction not in ("CALL", "PUT"):
                 continue
-            # Fix 77: payout live at check time, 7th element.
+            # Fix 79: payout is NOT stored here either — a
+            # backtest line is a FUTURE signal, so its own-time
+            # payout is not known at check time; storing the
+            # check-time payout would be the same Fix 77 bug.
+            # The payout column stays; these rows carry NULL.
             rows.append((line["asset"], line["hhmm"], direction,
-                         "backtest", None, None,
-                         payouts.get(candles_db.normalize_asset_name(
-                             line["asset"]))))
+                         "backtest", None, None, None))
         if rows:
             db.store_checker_backtest_checked(today, rows)
     except Exception as exc:

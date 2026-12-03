@@ -8,6 +8,14 @@ checker_backtest_checked (fresh DBs get it from the schema,
 existing DBs via the tolerant migration in CandleDB.init() /
 ensure_learning_tables()). NO backfill: past signals have no
 payout stored and that data is unrecoverable.
+Fix 79 CHANGED the Checker part: Checker rows now store NULL
+— the payout live at CHECK time is the WRONG payout for a
+morning signal (a 00:18 loss showed the 9 PM payout). The
+display looks the loss-TIME payout up from timestamped
+payout_snapshots instead (see test_fix_79.py). FS rows still
+store the payout live at generation time and Auto Live rows
+the payout live at send time — both ARE the signal's own
+time, so both stay correct.
 (b) Checker button: SHOW PAYOUT below SHOW LOSS CANDLE, in
 ALL 4 modes (the keyboard is mode-agnostic), shown exactly
 when SHOW LOSS CANDLE shows (the list has final losses).
@@ -67,6 +75,16 @@ def _seed_payouts(db):
     ])
 
 
+def _seed_snapshots(db):
+    """Fix 79: timestamped payout snapshots for the AAA losses
+    the click tests use — 91% at 10:00 and 10:02 on the check
+    date, i.e. the payout AT THE LOSSES' OWN TIME."""
+    db.store_payout_snapshots([
+        ("AAA_otc", 91, f"{_YESTERDAY} 10:00:00"),
+        ("AAA_otc", 91, f"{_YESTERDAY} 10:02:00"),
+    ])
+
+
 def _pct_index(line):
     """Character index of '%' inside the <code>...</code>
     content of one payout line (the shared-column check)."""
@@ -76,12 +94,16 @@ def _pct_index(line):
 
 
 def test_a_payout_stored_at_generate_check_time():
-    """(a) Payout stored at generate / check / send time:
-    FS list rows carry the payout live at generation, Checker
-    rows the payout live at check time, Auto Live rows the
-    payout live at send time. An asset with no payout snapshot
+    """(a) Payout stored at generate / send time: FS list rows
+    carry the payout live at generation, Auto Live rows the
+    payout live at send time (both ARE the signal's own time,
+    so both stay correct). An asset with no payout snapshot
     stores NULL (never a made-up number). Old 5/6-tuple calls
-    without a payout still work (back-compat with Fix 71)."""
+    without a payout still work (back-compat with Fix 71).
+    Fix 79: Checker rows now store NULL — the payout live at
+    CHECK time is the wrong payout for a morning signal, so
+    nothing is stored at check time; the display looks the
+    loss-TIME payout up from payout_snapshots instead."""
     db, tmp = _tmp_db()
     try:
         db.ensure_learning_tables()
@@ -106,8 +128,8 @@ def test_a_payout_stored_at_generate_check_time():
             "SELECT asset, minute, direction, payout FROM fs_generated"
         ).fetchall()}
         assert got.get(("EURUSD_otc", "14:05", "CALL")) is None, got
-        # Checker: AAA 91% on every stored row; a ZZZ line with
-        # no payout snapshot stores NULL.
+        # Checker: Fix 79 — rows store NULL now (no check-time
+        # payout); a ZZZ line with no payout snapshot also NULL.
         _db, _tmp, results, _summary = _checker_results()
         try:
             handlers._store_checker_results(db, results, _YESTERDAY)
@@ -118,8 +140,8 @@ def test_a_payout_stored_at_generate_check_time():
             {"asset": "ZZZ_otc", "hhmm": "10:00", "direction": "CALL",
              "result": "WIN", "actual": "CALL"}], _YESTERDAY)
         payouts = db.get_stored_payouts(_YESTERDAY, "checker")
-        assert payouts.get(("AAA_otc", "10:00", "CALL")) == 91, payouts
-        assert payouts.get(("AAA_otc", "10:00", "PUT")) == 91, payouts
+        assert payouts.get(("AAA_otc", "10:00", "CALL")) is None, payouts
+        assert payouts.get(("AAA_otc", "10:00", "PUT")) is None, payouts
         assert payouts.get(("ZZZ_otc", "10:00", "CALL")) is None, payouts
         # Fix 78: the 10:02 CALL line is M1 LOSS + MTG1 DOJI, so
         # it counts as DOJI and is NOT stored at all (no key).
@@ -140,7 +162,8 @@ def test_a_payout_stored_at_generate_check_time():
         src = inspect.getsource(auto_live._send_signal)
         assert "payout=payout" in src, src
         assert "get_payouts()" in src, src
-        print("  FS 75 / Checker 91 / Auto Live 75 stored; no-payout -> NULL")
+        print("  FS 75 / Auto Live 75 stored; Checker NULL (Fix 79); "
+              "no-payout -> NULL")
         print("  (a) PASS")
     finally:
         db.close()
@@ -206,6 +229,7 @@ def test_c_click_shows_only_losses_exact_format():
     try:
         db.ensure_learning_tables()
         _seed_payouts(db)
+        _seed_snapshots(db)  # Fix 79: the click reads snapshots now
         results = _losses_for_click_test()
         handlers._store_checker_results(db, results, _YESTERDAY)
         ctx = FakeContext()
@@ -333,6 +357,7 @@ def test_f_bw_loss_uses_derived_direction():
     try:
         db.ensure_learning_tables()
         _seed_payouts(db)
+        _seed_snapshots(db)  # Fix 79: payout comes from snapshots now
         lookup = _checker_lookup()
         results, _summary = check_signals(
             ["AAA-OTC,10:00 M1"], lookup, _YESTERDAY,
@@ -344,7 +369,11 @@ def test_f_bw_loss_uses_derived_direction():
         assert losses == [{"asset": "AAA-OTC", "hhmm": "10:00",
                            "direction": None, "expected": "PUT"}], losses
         handlers._store_checker_results(db, results, _YESTERDAY)
+        # Fix 79: the stored payout is NULL now; the 91% comes
+        # from the snapshot at the loss's own 10:00.
         payouts = db.get_stored_payouts(_YESTERDAY, "checker")
+        assert payouts.get(("AAA_otc", "10:00", "PUT")) is None, payouts
+        payouts = handlers._payout_map_for_losses(db, losses, _YESTERDAY)
         assert payouts.get(("AAA_otc", "10:00", "PUT")) == 91, payouts
         text = handlers._format_payout_list(losses, payouts)
         assert "AAA-OTC,10:00 M1   91%" in text, text

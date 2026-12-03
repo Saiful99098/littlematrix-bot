@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS candles (
     high REAL NOT NULL,
     low REAL NOT NULL,
     close REAL NOT NULL,
+    src TEXT NOT NULL DEFAULT 'batch',
     UNIQUE(asset, ts)
 );
 CREATE INDEX IF NOT EXISTS idx_candles_asset_ts ON candles (asset, ts);
@@ -105,6 +106,27 @@ CREATE TABLE IF NOT EXISTS payouts (
     is_open INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT
 );
+"""
+
+# Fix 79 (the owner, 2026-12-03) — timestamped payout
+# snapshots. Fix 77 stored the payout LIVE AT CHECK TIME with
+# the signal — wrong: a morning 00:18 loss showed the 9 PM
+# payout (83%). The payout of a signal is the payout AT THE
+# SIGNAL'S OWN TIME, so every capture is now kept WITH its
+# timestamp, and SHOW PAYOUT looks up the snapshot NEAREST
+# the loss's HH:MM (within +/-30 min; farther than that ->
+# missing, never a fake number). One row per (asset, capture)
+# — the live stream captures every 2 min, the collector every
+# 30 min — and the 60-day cleanup prunes them with the
+# candles (same retention, same worker).
+SCHEMA_PAYOUT_SNAPSHOTS = """
+CREATE TABLE IF NOT EXISTS payout_snapshots (
+    asset TEXT NOT NULL,
+    payout INTEGER,
+    captured_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_payout_snapshots_asset_time
+    ON payout_snapshots (asset, captured_at);
 """
 
 # Fix 71 (the owner, 2026-12-03) — self-learning tables. The
@@ -362,15 +384,46 @@ class CandleDB:
             cur.execute(SCHEMA_CANDLES)
             cur.execute(SCHEMA_STATE)
             cur.execute(SCHEMA_PAYOUTS)
+            cur.execute(SCHEMA_PAYOUT_SNAPSHOTS)
             cur.execute(SCHEMA_LEARNING)
         else:
             cur.executescript(SCHEMA_CANDLES)
             cur.executescript(SCHEMA_STATE)
             cur.executescript(SCHEMA_PAYOUTS)
+            cur.executescript(SCHEMA_PAYOUT_SNAPSHOTS)
             cur.executescript(SCHEMA_LEARNING)
             conn.commit()
         self._ensure_payout_columns()
+        self._ensure_candle_src_column()
         return self
+
+    def _ensure_candle_src_column(self):
+        """Fix 80: add the `src` flag to the candles table on DBs
+        created before this fix (fresh DBs get it from
+        SCHEMA_CANDLES above). 'tick' = built from live ticks by
+        the stream; 'batch' = batch/event truth. The default is
+        'batch' — the SAFE side: a pre-fix row can never be
+        overwritten by a late tick (only the batch corrects it).
+        Tolerant — Postgres ADD COLUMN IF NOT EXISTS, SQLite
+        try/except duplicate-column (the Fix 77 migration
+        pattern) — a failure only logs, it never breaks startup."""
+        try:
+            if self.backend == "postgres":
+                self._execute(
+                    "ALTER TABLE candles ADD COLUMN IF NOT EXISTS "
+                    "src TEXT NOT NULL DEFAULT 'batch'")
+            else:
+                import sqlite3
+                try:
+                    self._execute(
+                        "ALTER TABLE candles ADD COLUMN src TEXT "
+                        "NOT NULL DEFAULT 'batch'")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column" not in str(exc):
+                        raise
+        except Exception as exc:
+            logger.warning(
+                "candles_db: src column migration failed: %s", exc)
 
     def _ensure_payout_columns(self):
         """Fix 77: add the `payout` column to the three
@@ -410,8 +463,10 @@ class CandleDB:
         cur = conn.cursor()
         if self.backend == "postgres":
             cur.execute(SCHEMA_LEARNING)
+            cur.execute(SCHEMA_PAYOUT_SNAPSHOTS)
         else:
             cur.executescript(SCHEMA_LEARNING)
+            cur.executescript(SCHEMA_PAYOUT_SNAPSHOTS)
             conn.commit()
         self._ensure_payout_columns()
         return self
@@ -458,7 +513,8 @@ class CandleDB:
         return cur
 
     # -- candles ------------------------------------------------------
-    def insert_candles(self, asset, rows, on_conflict="nothing"):
+    def insert_candles(self, asset, rows, on_conflict="nothing",
+                       source="batch"):
         """Insert candles. rows: list of dicts with keys
         ts (aware datetime, UTC, or ISO string), open, high, low, close.
         Duplicates (same asset+ts) are ignored by the UNIQUE index.
@@ -466,7 +522,16 @@ class CandleDB:
         on_conflict="update" (batch/event truth only): a later insert
         OVERWRITES the row — the batch collector and the server's own
         closed-candle events correct tick-built rows (the tick builder
-        inserts with "nothing" and can never overwrite truth)."""
+        inserts with "nothing" and can never overwrite truth).
+        source (Fix 80): 'tick' for rows built from live ticks,
+        'batch' for batch/event truth (the default — also the
+        column default, so pre-fix rows and test inserts count as
+        batch truth). The update path stamps the source too, and
+        its WHERE also fires when the stored source differs — a
+        batch row confirming a tick-built minute (even with
+        identical values) promotes it to batch truth, so a later
+        late tick can never touch it again. A batch-after-batch
+        repeat still counts 0 (values AND source already match)."""
         asset = normalize_asset_name(asset)
         if not rows:
             return 0
@@ -476,27 +541,31 @@ class CandleDB:
             if isinstance(ts, datetime):
                 ts = utc_iso(ts)
             data.append((asset, ts, float(r["open"]), float(r["high"]),
-                         float(r["low"]), float(r["close"])))
+                         float(r["low"]), float(r["close"]), source))
         if on_conflict == "update":
             # The WHERE keeps the "new rows" count honest: a repeat
             # insert of identical values updates nothing and counts
             # 0 (the collector's idempotency tests rely on this), while
             # a genuinely different row (a tick-built minute corrected
-            # by the batch) is overwritten and counted.
-            sql = ("INSERT INTO candles (asset, ts, open, high, low, close) "
-                   "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (asset, ts) DO UPDATE SET "
+            # by the batch) is overwritten and counted. The src
+            # comparison (Fix 80) promotes a tick row to batch truth
+            # even when the values already match.
+            sql = ("INSERT INTO candles (asset, ts, open, high, low, close, src) "
+                   "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (asset, ts) DO UPDATE SET "
                    "open = EXCLUDED.open, high = EXCLUDED.high, "
-                   "low = EXCLUDED.low, close = EXCLUDED.close "
+                   "low = EXCLUDED.low, close = EXCLUDED.close, "
+                   "src = EXCLUDED.src "
                    "WHERE candles.open <> EXCLUDED.open "
                    "OR candles.high <> EXCLUDED.high "
                    "OR candles.low <> EXCLUDED.low "
-                   "OR candles.close <> EXCLUDED.close")
+                   "OR candles.close <> EXCLUDED.close "
+                   "OR candles.src <> EXCLUDED.src")
         elif self.backend == "postgres":
-            sql = ("INSERT INTO candles (asset, ts, open, high, low, close) "
-                   "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (asset, ts) DO NOTHING")
+            sql = ("INSERT INTO candles (asset, ts, open, high, low, close, src) "
+                   "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (asset, ts) DO NOTHING")
         else:
-            sql = ("INSERT OR IGNORE INTO candles (asset, ts, open, high, low, close) "
-                   "VALUES (?, ?, ?, ?, ?, ?)")
+            sql = ("INSERT OR IGNORE INTO candles (asset, ts, open, high, low, close, src) "
+                   "VALUES (?, ?, ?, ?, ?, ?, ?)")
         cur = self._executemany(sql, data)
         n = (cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0
              else len(data))
@@ -508,6 +577,24 @@ class CandleDB:
         if n > 0:
             self._invalidate_assets_cache()
         return n
+
+    def update_tick_candle(self, asset, minute_ts, price):
+        """Fix 80: fold ONE late tick into a tick-built candle.
+        close becomes the late price; high/low are the extremes
+        against it; open never moves (first tick of the minute).
+        Applies ONLY when the stored row's source is 'tick' — a
+        batch row is NEVER overwritten by a tick, and a missing
+        row updates nothing. Returns rows updated (0 or 1).
+        Plain UPDATE with a CASE WHEN — no SUM, Postgres-safe."""
+        asset = normalize_asset_name(asset)
+        ts = utc_iso(datetime.fromtimestamp(minute_ts, tz=timezone.utc))
+        cur = self._execute(
+            "UPDATE candles SET close = ?, "
+            "high = CASE WHEN ? > high THEN ? ELSE high END, "
+            "low = CASE WHEN ? < low THEN ? ELSE low END "
+            "WHERE asset = ? AND ts = ? AND src = 'tick'",
+            (price, price, price, price, price, asset, ts))
+        return cur.rowcount if cur.rowcount is not None else 0
 
     def get_candles(self, asset, date_str):
         """Candles for one asset on one FULL Dhaka date (00:00-23:59).
@@ -1164,6 +1251,73 @@ class CandleDB:
             "SELECT asset, payout_1m, is_open, updated_at FROM payouts "
             "ORDER BY payout_1m DESC NULLS LAST, asset")
         return [(row[0], row[1], bool(row[2]), row[3]) for row in cur.fetchall()]
+
+    def store_payout_snapshots(self, rows):
+        """Fix 79: store timestamped payout snapshots — rows are
+        (asset, payout, captured_at) with captured_at a Dhaka
+        'YYYY-MM-DD HH:MM:SS' string. One row per capture per
+        asset (live stream every 2 min, collector every 30 min);
+        the 60-day cleanup prunes them. Called from
+        collector._capture_payouts, so both capture paths write
+        here. Best-effort caller-side — never raises into a
+        collection run (the caller swallows errors)."""
+        if not rows:
+            return
+        data = [(normalize_asset_name(a),
+                 (int(round(p)) if p is not None else None), c)
+                for a, p, c in rows]
+        self._executemany(
+            "INSERT INTO payout_snapshots (asset, payout, captured_at) "
+            "VALUES (?, ?, ?)", data)
+
+    def get_payout_at(self, asset, date_str, hhmm, window_minutes=30):
+        """Fix 79: the payout % nearest to ONE signal's OWN time
+        — the snapshot closest (before or after) to date_str +
+        hhmm, within +/-window_minutes. None when no snapshot is
+        that close: missing -> '—' in SHOW PAYOUT, never a fake
+        number. The window is +/-30 min: captures run every
+        ~2 min, so a live signal is normally ~2 min from a
+        snapshot; the window only tolerates capture gaps. SQL is
+        a plain range scan on the (asset, captured_at) index —
+        no SUM, no backend-specific functions."""
+        try:
+            target = datetime.strptime(f"{date_str} {hhmm}",
+                                       "%Y-%m-%d %H:%M")
+        except Exception:
+            return None
+        lo = (target - timedelta(minutes=window_minutes)).strftime(
+            "%Y-%m-%d %H:%M:%S")
+        hi = (target + timedelta(minutes=window_minutes)).strftime(
+            "%Y-%m-%d %H:%M:%S")
+        try:
+            cur = self._execute(
+                "SELECT payout, captured_at FROM payout_snapshots "
+                "WHERE asset = ? AND captured_at >= ? "
+                "AND captured_at <= ?",
+                (normalize_asset_name(asset), lo, hi))
+            rows = cur.fetchall()
+        except Exception:
+            return None
+        best, best_diff = None, None
+        for payout, captured_at in rows:
+            try:
+                t = datetime.strptime(captured_at, "%Y-%m-%d %H:%M:%S")
+            except Exception:
+                continue
+            diff = abs((t - target).total_seconds())
+            if best_diff is None or diff < best_diff:
+                best, best_diff = payout, diff
+        return int(best) if best is not None else None
+
+    def prune_old_payout_snapshots(self, cutoff_date):
+        """Fix 79: delete payout snapshots older than the cutoff
+        Dhaka date (60-day retention, same as candles). Returns
+        rows deleted. String compare works: captured_at is a
+        fixed-width 'YYYY-MM-DD HH:MM:SS' Dhaka string."""
+        cur = self._execute(
+            "DELETE FROM payout_snapshots WHERE captured_at < ?",
+            (cutoff_date + " 00:00:00",))
+        return cur.rowcount if cur.rowcount is not None else 0
 
     # -- self-learning (Fix 71) ---------------------------------------
     # All SQL here is Postgres-compatible by construction (the Fix

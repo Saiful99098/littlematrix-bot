@@ -455,6 +455,19 @@ async def _capture_payouts(db, session):
         logger.info("collector: payouts stored for %d assets", len(payouts))
     except Exception as exc:
         logger.warning("collector: payout store failed: %s", exc)
+    try:
+        # Fix 79: the SAME capture, WITH its timestamp — SHOW
+        # PAYOUT looks the loss-TIME payout up from these rows
+        # (the payouts table above only keeps the LATEST value,
+        # which is the wrong payout for a morning signal checked
+        # at night). Written here, so both capture paths — the
+        # collector loop (every 30 min) and the live stream
+        # (every 2 min) — snapshot. A failure here must never
+        # break the run: the latest-value table already landed.
+        now = dhaka_now().strftime("%Y-%m-%d %H:%M:%S")
+        db.store_payout_snapshots([(a, p, now) for a, (p, o) in payouts.items()])
+    except Exception as exc:
+        logger.warning("collector: payout snapshot store failed: %s", exc)
 
 
 # A DB asset counts as "recently trading" when its last stored candle

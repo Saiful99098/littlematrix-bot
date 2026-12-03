@@ -166,9 +166,13 @@ def _cleanup(db, today):
     start_utc, _ = dhaka_date_range_utc(cutoff)
     deleted = db.delete_old_candles(utc_iso(start_utc))
     pruned = db.prune_old_generated(cutoff)
+    # Fix 79: payout snapshots share the 60-day retention —
+    # pruned here with the candles, same cutoff.
+    snaps = db.prune_old_payout_snapshots(cutoff)
     logger.info("learning-worker: 60-day cleanup — %d candles older than "
-                "%s deleted, %d old generated/sent rows pruned",
-                deleted, cutoff, pruned)
+                "%s deleted, %d old generated/sent rows pruned, "
+                "%d old payout snapshots pruned",
+                deleted, cutoff, pruned, snaps)
     return deleted, pruned
 
 
