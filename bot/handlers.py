@@ -46,7 +46,7 @@ from .filters import (
     parse_line,
     progress_bar,
 )
-from .premium_emoji import BUTTON_ICONS, pe, restore_premium_emojis
+from .premium_emoji import BUTTON_ICONS, PREMIUM_EMOJI, pe, restore_premium_emojis
 from .signal_engine import (
     ai_next_signal,
     annotate_validation,
@@ -279,6 +279,217 @@ def _today_limits_text(user_id):
         return "\n".join(lines)
     except Exception:
         return ""
+
+
+# ---------------------------------------------------------------------------
+# My Status table redesign (Fix 68, the owner, 2026-12-03)
+# ---------------------------------------------------------------------------
+# The Brazilian Quotex AI bot's MY PROFILE screenshot: a table.
+# Telegram has no real HTML table, so My Status is a monospace
+# box-drawing table (┌─┬─┐ │ │) inside <pre>, in two sections:
+# the account table on top, TODAY'S USAGE below it.
+#
+# Premium emoji vs <pre>: a <tg-emoji> tag does NOT render inside
+# a <pre>/code block (Fix 59 lesson) — a pe() tag in the table
+# would show a BLANK cell. So the premium pe() tags live on the
+# lines OUTSIDE the tables (the My Status header, the TODAY'S
+# USAGE header, the Contact line), where they render; the row
+# labels inside the tables use the SAME glyphs as pe() fallbacks
+# (PREMIUM_EMOJI[name][1] — the exact char a non-Premium user
+# sees for that premium emoji), which DO render inside <pre>.
+# The win/loss symbols (✅ ❌) are plain Unicode for the same
+# reason — the Checker already renders them inside code blocks.
+def _fb(name):
+    """The fallback glyph for a premium emoji name — the exact
+    char pe(name) shows to a non-Premium user. Used for row
+    labels inside <pre> tables, where a <tg-emoji> tag cannot
+    render."""
+    return PREMIUM_EMOJI[name][1]
+
+
+def _disp_width(text):
+    """Display width of `text` in a monospace block: wide chars
+    (emoji) count 2, a variation selector (U+FE0F) counts 0 —
+    it joins the previous char into one emoji presentation
+    (ℹ️ ✨ ✅ ❌). Box-drawing / geometric chars count 1."""
+    import unicodedata
+
+    s = str(text)
+    w = 0
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if ch == "\ufe0f":
+            i += 1
+            continue
+        if i + 1 < len(s) and s[i + 1] == "\ufe0f":
+            w += 2
+            i += 2
+            continue
+        w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        i += 1
+    return w
+
+
+def _pad_disp(text, width):
+    """Pad `text` with spaces to display width `width`."""
+    text = str(text)
+    return text + " " * max(0, width - _disp_width(text))
+
+
+def _box_table(rows, header=None):
+    """A monospace box-drawing table (Fix 68). rows is a list of
+    (emoji_glyph, label, value); header is an optional (label,
+    value) column-header pair. Every row carries exactly one
+    emoji, so the emoji column is uniform and the grid stays
+    aligned. Returns the table text WITHOUT <pre> — the caller
+    wraps it. The header row (when given) has a blank emoji
+    cell and a ├─┼─┤ separator under it."""
+    emoji_w = max((_disp_width(e) for e, _l, _v in rows), default=0)
+    label_w = max((_disp_width(l) for _e, l, _v in rows), default=0)
+    if header is not None:
+        label_w = max(label_w, _disp_width(header[0]))
+    value_w = max((_disp_width(v) for _e, _l, v in rows), default=0)
+    if header is not None:
+        value_w = max(value_w, _disp_width(header[1]))
+
+    def _border(left, mid, right, join):
+        return (left + "─" * (emoji_w + 2) + join
+                + "─" * (label_w + 2) + join
+                + "─" * (value_w + 2) + right)
+
+    def _row(emoji, label, value):
+        return ("│ " + _pad_disp(emoji, emoji_w)
+                + " │ " + _pad_disp(label, label_w)
+                + " │ " + _pad_disp(value, value_w) + " │")
+
+    lines = [_border("┌", "┬", "┐", "┬")]
+    if header is not None:
+        lines.append(_row("", header[0], header[1]))
+        lines.append(_border("├", "┼", "┤", "┼"))
+    for emoji, label, value in rows:
+        lines.append(_row(emoji, label, value))
+    lines.append(_border("└", "┴", "┘", "┴"))
+    return "\n".join(lines)
+
+
+def _win_rate_squares(pct):
+    """10 progress squares for a win% (Fix 68): ▰ filled =
+    round(pct/10) — the same ▰/▱ blocks as the FS loading bar."""
+    filled = max(0, min(10, int(pct / 10 + 0.5)))
+    return "▰" * filled + "▱" * (10 - filled)
+
+
+# My Status usage-table rows: (premium-emoji key, usage key, label).
+# The 7 limited features keep _LIMIT_LABELS order; Auto Live is
+# minutes; Futures Signal OTC and Checker are unlimited for
+# everyone (0/∞).
+_USAGE_TABLE_ROWS = [
+    ("sparkle", "ai_signal", "AI Signal"),
+    ("green", "market_live", "Market Live"),
+    ("money", "payouts", "Payouts"),
+    ("search", "candle_scan", "Candle Scan"),
+    ("up", "trend_scan", "Trend Scan"),
+    ("chart", "backtest", "Backtest Lab"),
+    ("refresh", "formatter", "Signal Formatter"),
+    ("bell", "auto_live", "Auto Live"),
+    ("lightning", "futures_otc", "Futures Signal OTC"),
+    ("check", "checker", "Checker"),
+]
+
+
+def _status_usage_rows(user_id):
+    """(emoji, label, value) rows for the My Status TODAY'S USAGE
+    table (Fix 68), or None for the admin — the owner has NO
+    limits block (existing rule). Premium users are unlimited:
+    every limit is ∞. Free users see used/limit per feature.
+    Returns [] (no section) when the DB cannot be read — a DB
+    error hides the section rather than breaking My Status."""
+    if _is_admin(user_id):
+        return None
+    try:
+        unlimited = database.is_premium(user_id)
+    except Exception:
+        unlimited = False
+    try:
+        today = _today_date_str()
+        rows = []
+        for emoji_key, key, label in _USAGE_TABLE_ROWS:
+            if key == "futures_otc" or key == "checker":
+                # Unlimited for everyone and never counted.
+                rows.append((_fb(emoji_key), label, "0 / ∞"))
+                continue
+            used = 0 if unlimited else database.get_usage(
+                user_id, key, today)
+            if key == "auto_live":
+                limit = "∞" if unlimited else (
+                    f"{config.AUTO_LIVE_FREE_MINUTES} min")
+            else:
+                limit = "∞" if unlimited else str(config.FREE_DAILY_LIMIT)
+            rows.append((_fb(emoji_key), label, f"{used} / {limit}"))
+        return rows
+    except Exception:
+        return []
+
+
+def _my_status_text(user_id, username=""):
+    """The redesigned My Status text (Fix 68): a box-drawing
+    account table on top (User ID, Status, Plan, All-time W/L,
+    Win rate % + progress squares, MATRIX coins, Referrals) and
+    a TODAY'S USAGE table below it (each feature used/limit).
+    Premium pe() tags are on the header / section / contact
+    lines outside the <pre> tables, where they render; the row
+    labels inside the tables use the matching fallback glyphs.
+    The admin sees NO usage section (existing rule). No
+    'Official Website' row — there is no website; Contact is
+    @LittleMatrix instead. Never raises; on a DB error the
+    affected numbers fall back to 0 / '—'."""
+    try:
+        u = database.get_or_create_user(user_id, username or "")
+    except Exception:
+        u = {}
+    try:
+        premium = database.is_premium(user_id)
+    except Exception:
+        premium = False
+    until = (u.get("premium_until") or "—") if isinstance(u, dict) else "—"
+    if until != "—":
+        # The stored value is a full ISO timestamp
+        # ("2027-01-01T18:54:35") — the table only needs the date.
+        until = until[:10]
+    try:
+        coins = database.get_coin_balance(user_id)
+    except Exception:
+        coins = 0
+    try:
+        wins, losses = database.get_al_wl(user_id)
+    except Exception:
+        wins, losses = 0, 0
+    total = wins + losses
+    pct = (wins * 100 // total) if total else 0
+    wr_text = f"{pct}%" if total else "—"
+    try:
+        joins = database.get_referral_stats(user_id).get("joins", 0)
+    except Exception:
+        joins = 0
+    top_rows = [
+        (_fb("info"), "User ID", str(user_id)),
+        (_fb("crown"), "Status", "PREMIUM" if premium else "FREE"),
+        (_fb("star"), "Plan",
+         f"Premium — until {until}" if premium else "Free"),
+        (_fb("chart"), "All-time W/L", f"✅ {wins} · ❌ {losses}"),
+        (_fb("up"), "Win rate", f"{wr_text} {_win_rate_squares(pct)}"),
+        (_fb("money"), "MATRIX coins", str(coins)),
+        (_fb("party"), "Referrals", str(joins)),
+    ]
+    text = (f"{pe('crown')}{pe('diamond')} My Status\n"
+            f"<pre>{_box_table(top_rows)}</pre>")
+    usage_rows = _status_usage_rows(user_id)
+    if usage_rows:
+        text += (f"\n\n{pe('chart')} TODAY'S USAGE\n"
+                 f"<pre>{_box_table(usage_rows, header=('Feature', 'Used'))}</pre>")
+    text += f"\n\n{pe('message')} Contact: @LittleMatrix"
+    return text
 
 
 def _free_feature_allowed(user_id, feature):
@@ -2418,16 +2629,11 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=back_keyboard(), parse_mode="HTML")
         return
     if data == "menu_status":
+        # Fix 68: the redesigned My Status — box-drawing tables
+        # (account on top, TODAY'S USAGE below); the admin sees
+        # no usage section, premium users see ∞ limits.
         user = update.effective_user
-        u = database.get_or_create_user(user.id, user.username or "")
-        premium = f"{pe('diamond')}{pe('crown')} Premium" if database.is_premium(user.id) else "Free"
-        until = u.get("premium_until") or "—"
-        coins = database.get_coin_balance(user.id)
-        text = (f"{pe('crown')}{pe('diamond')} My Status\n{DIVIDER}\nID: {user.id}\nStatus: {premium}\n"
-                f"Premium until: {until}\nMATRIX coins: {coins}")
-        limits = _today_limits_text(user.id)
-        if limits:
-            text += f"\n{DIVIDER}\n{limits}"
+        text = _my_status_text(user.id, user.username or "")
         await query.edit_message_text(
             text, reply_markup=back_keyboard(), parse_mode="HTML")
         return
@@ -3735,6 +3941,34 @@ def fs_progress_bar(pct):
     return "▰" * filled + "▱" * (10 - filled) + f" {pct:.0f}%"
 
 
+_FS_STAGE_MILESTONES = (10, 40, 70, 90, 100)
+_FS_LIVE_PCT_RATE = 1.0  # % per second the shown number creeps
+
+
+def fs_display_pct(stage_pct, elapsed_in_stage):
+    """Fix 67 — the LIVE % for the FS progress bar.
+
+    Root cause (Fix 65): the bar echoed the raw stage pct,
+    and there are only 5 stages — 10/40/70/90/100. In db mode
+    the wall-clock cost is ONE SQL query
+    (get_minute_stats_split, 10-30 s) sitting between the 10%
+    and the 40% stage, so the number sat at 10% for the whole
+    generation; the 40/70/90/100 stages then fired within ~1 s
+    of each other, faster than Telegram's ~1 edit/sec, so those
+    edits were flood-swallowed (the except: pass hid it) and
+    the user only ever saw 10%. This creeps the SHOWN % toward
+    the next milestone at 1%/s while a stage is in progress, so
+    the number rises live (10 -> 11 -> 12 ...) and never sits
+    still; it stops one point below the next milestone and jumps
+    to the real stage value when the stage completes, so it
+    never over-promises and never goes backwards."""
+    nxt = next((m for m in _FS_STAGE_MILESTONES if m > stage_pct),
+               100)
+    cap = nxt - 1 if nxt > stage_pct else stage_pct
+    shown = stage_pct + int(elapsed_in_stage * _FS_LIVE_PCT_RATE)
+    return min(cap, shown)
+
+
 def fs_progress_text(pct, stage, label, days, start, end):
     """Fix 65 — the full FS progress message (one message,
     edited in place as stages complete): header + bar +
@@ -3771,19 +4005,46 @@ async def _compute_futures_with_progress(context, start, end,
     result text. Progress edits are cosmetic; a failed edit
     never blocks the result. The old "Fetching candles..."
     line is gone — the owner (2026-12-02) said it looks
-    pointless; the bar shows real stages instead."""
+    pointless; the bar shows real stages instead.
+
+    Fix 67 — the % is LIVE now, not stage-bound: the shown
+    number creeps toward the next milestone at 1%/s while a
+    stage runs (fs_display_pct), so it rises through the long
+    SQL query instead of sitting at 10%; and edits are
+    throttled to at most one per second (Telegram's practical
+    edit limit), so the end-burst stages are no longer
+    flood-swallowed."""
     progress = {"pct": 0, "stage": "Starting…"}
     task = asyncio.ensure_future(
         _compute_futures_text(context, start, end, progress=progress))
+    loop = asyncio.get_running_loop()
     last_shown = -1
+    last_edit_at = 0.0
+    stage_pct = 0
+    stage_since = loop.time()
     while not task.done():
         await asyncio.sleep(0.25)
-        pct = progress["pct"]
-        if pct != last_shown:
-            last_shown = pct
+        real = progress["pct"]
+        now = loop.time()
+        if real != stage_pct:
+            # A real stage completed — show its value at once.
+            # Stages only rise, and the creep caps one point
+            # below the next milestone, so the shown % never
+            # goes backwards here.
+            stage_pct = real
+            stage_since = now
+        shown = fs_display_pct(stage_pct, now - stage_since)
+        # Fix 67: edit at most once a second, and only when the
+        # shown % actually moved — the Fix 65 loop edited on
+        # every stage change, so the 40/70/90/100 burst (all
+        # within ~1 s) hit Telegram's ~1 edit/sec limit and was
+        # silently swallowed.
+        if shown != last_shown and now - last_edit_at >= 1.0:
+            last_shown = shown
+            last_edit_at = now
             try:
                 await edit_text(
-                    fs_progress_text(pct, progress["stage"], label,
+                    fs_progress_text(shown, progress["stage"], label,
                                      days, start, end),
                     parse_mode="HTML")
             except Exception:

@@ -594,6 +594,16 @@ async def _auto_live_tick(bot, db, now_fn=None):
             history[key] = []
         else:
             history[key] = entries
+        # Fix 68: light all-time W/L counting for My Status —
+        # counts from now on (old signals show 0). Only the
+        # USER's own result counts (sig["uid"]); the channel
+        # copies banked below never count toward anyone's W/L.
+        # DOJI is not counted, like the Checker accuracy.
+        try:
+            if users_db is not None:
+                users_db.record_al_result(sig["uid"], outcome)
+        except Exception:
+            pass
         # Bank it in each channel this result was sent to (the owner,
         # 2026-11-29): a channel's own 5-signal summary fires at 5,
         # independently per channel — channel A hitting 5 sends a

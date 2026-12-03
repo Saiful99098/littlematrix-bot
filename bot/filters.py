@@ -8,6 +8,11 @@ all three agree:
 1) WIN % — over the past N days, how often did the candle at that
    HH:MM go in the line's direction (CALL = green, PUT = red)?
    DOJI days are excluded. Keep when win % >= the typed threshold.
+   Fix 67 (the owner, 2026-12-03): the win% is MTG1-aware, like
+   FS Fix 65/66 — an M1 loss is a win when the NEXT minute's
+   candle went the same direction, so win% = (M1 wins + MTG1
+   wins) / voting days. No MTG / Non-MTG button — every line is
+   checked by the MTG method.
 2) TREND — the asset's EMA9/21 trend (last 60 closes today) must
    agree with the line's direction. When there are not enough
    candles to compute a trend, this check is skipped, not failed.
@@ -79,6 +84,20 @@ def _prev_hhmm(hhmm):
     return f"{total // 60:02d}:{total % 60:02d}"
 
 
+def _next_minute(date, hhmm):
+    """The minute after HH:MM on `date` — (hhmm, date). 23:59
+    rolls to the next day's 00:00 (Fix 67: the T+1 for a
+    23:59 signal lives on the next calendar day)."""
+    from datetime import datetime, timedelta
+
+    h, m = hhmm.split(":")
+    total = int(h) * 60 + int(m) + 1
+    if total >= 1440:
+        d = datetime.strptime(date, "%Y-%m-%d") + timedelta(days=1)
+        return "00:00", d.strftime("%Y-%m-%d")
+    return f"{total // 60:02d}:{total % 60:02d}", date
+
+
 def _today_str():
     from datetime import datetime, timedelta, timezone
 
@@ -89,12 +108,28 @@ def _win_rate_and_pattern(db, asset, hhmm, direction, days, today):
     """(win_rate, votes, pattern_info) for one signal line over
     `days` completed days before `today`.
 
-    win_rate is the fraction of days (with a non-DOJI T candle)
-    whose T candle matched `direction`. votes is how many days
-    voted. pattern_info is (pattern, t1_calls, t1_puts, blackout,
-    whiteout) where pattern is "BLACKOUT" / "WHITEOUT" / None and
-    blackout / whiteout are the raw day counts (days where T went
-    opposite / same as that day's T-1). Fix 34 added the two raw
+    Fix 67 — win_rate is MTG1-aware (like FS Fix 65/66): a day
+    is a win when the T candle went `direction` (M1 win) OR
+    when T went the other way but the NEXT minute's (T+1)
+    candle went `direction` (MTG1 recovery). Win% = (M1 wins
+    + MTG1 wins) / voting days. The T+1 candle is read from
+    the DB with the same get_candle call as T (one indexed
+    lookup per voting day); 23:59's T+1 is the next day's
+    00:00; a missing / DOJI T+1 recovers nothing — the loss
+    stands. DOJI T days still cast no vote, as before.
+
+    votes is how many days voted (non-DOJI T). pattern_info
+    is (pattern, t1_calls, t1_puts, blackout, whiteout,
+    mtg_blackout, mtg_whiteout) where pattern is "BLACKOUT" /
+    "WHITEOUT" / None (M1-based, as before) and blackout /
+    whiteout are the raw M1 day counts (days where T went
+    opposite / same as that day's T-1). mtg_blackout /
+    mtg_whiteout are the MTG1-aware counts: a day counts for
+    a mode when T went that mode's way OR when T went the
+    other way but T+1 went the mode's way — so one day can
+    count for both modes (M1 win one way, MTG1 recovery the
+    other), and each mode's win% is its mtg count / the same
+    vote base (blackout + whiteout). Fix 34 added the two raw
     counts so the Blackout/Whiteout filter can compute its win%
     from them without re-running the DB loop.
     """
@@ -104,12 +139,14 @@ def _win_rate_and_pattern(db, asset, hhmm, direction, days, today):
     dates = db.get_dates(asset) if hasattr(db, "get_dates") else []
     dates = [d for d in dates if d < today][-days:]
     if not dates:
-        return None, 0, (None, 0, 0, 0, 0)
+        return None, 0, (None, 0, 0, 0, 0, 0, 0)
     t1 = _prev_hhmm(hhmm)
     wins = 0
     votes = 0
     blackout = 0
     whiteout = 0
+    mtg_blackout = 0
+    mtg_whiteout = 0
     t1_calls = 0
     t1_puts = 0
     for date in dates:
@@ -124,7 +161,19 @@ def _win_rate_and_pattern(db, asset, hhmm, direction, days, today):
         if t_dir not in ("CALL", "PUT"):
             continue
         votes += 1
+        # Fix 67: the T+1 candle (same DB, one indexed lookup).
+        # Needed for the fixed-direction recovery below and for
+        # the MTG1-aware BW counts — fetched once per voting day.
+        n_hhmm, n_date = _next_minute(date, hhmm)
+        c_next = db.get_candle(asset, n_date, n_hhmm)
+        n_dir = (candle_direction(normalize_candle(c_next))
+                 if c_next else None)
+        if n_dir not in ("CALL", "PUT"):
+            n_dir = None
         if t_dir == direction:
+            wins += 1
+        elif n_dir == direction:
+            # MTG1 recovery — the M1 loss wins on the next minute.
             wins += 1
         if t1:
             c1 = db.get_candle(asset, date, t1)
@@ -139,17 +188,29 @@ def _win_rate_and_pattern(db, asset, hhmm, direction, days, today):
                 if t1_dir in ("CALL", "PUT"):
                     if t_dir != t1_dir:
                         blackout += 1
+                        # M1 Blackout win already; a T+1 that went
+                        # the same way as T-1 also wins Whiteout
+                        # via MTG1.
+                        mtg_blackout += 1
+                        if n_dir == t1_dir:
+                            mtg_whiteout += 1
                     else:
                         whiteout += 1
+                        # M1 Whiteout win already; a T+1 that went
+                        # opposite T-1 also wins Blackout via MTG1.
+                        mtg_whiteout += 1
+                        if n_dir is not None and n_dir != t1_dir:
+                            mtg_blackout += 1
     if votes == 0:
-        return None, 0, (None, 0, 0, 0, 0)
+        return None, 0, (None, 0, 0, 0, 0, 0, 0)
     pattern = None
     if blackout > whiteout:
         pattern = "BLACKOUT"
     elif whiteout > blackout:
         pattern = "WHITEOUT"
     return wins / votes, votes, (pattern, t1_calls, t1_puts,
-                                 blackout, whiteout)
+                                 blackout, whiteout,
+                                 mtg_blackout, mtg_whiteout)
 
 
 def _trend_agrees(db, asset, direction, today):
@@ -202,6 +263,12 @@ def filter_one_line_bw(db, line, days, pct, today, mode):
     direction to be opposite/same to, so it votes neither way,
     just like a DOJI T day is excluded from the OTC win%.
 
+    Fix 67 — the win% is MTG1-aware (like FS Fix 65/66): a day
+    where T went the WRONG way still wins when the NEXT
+    minute's (T+1) candle went the mode's way, so the win% is
+    the MTG1-aware count / the same vote base. Dominance is
+    judged on the same MTG1-aware counts.
+
     The line is kept only when (a) that win% >= the typed %,
     (b) the mode's pattern is strictly dominant (blackout >
     whiteout for Blackout, whiteout > blackout for Whiteout — a
@@ -223,21 +290,22 @@ def filter_one_line_bw(db, line, days, pct, today, mode):
         db, line["asset"], line["hhmm"], "CALL", days, today)
     if _win_rate is None:
         return False, (line, None, None, False, "no data")
-    pattern, t1_calls, t1_puts, blackout, whiteout = pat
+    pattern, t1_calls, t1_puts, blackout, whiteout, \
+        mtg_blackout, mtg_whiteout = pat
     bw_votes = blackout + whiteout
     if bw_votes == 0:
         return False, (line, None, None, False, "no data")
     if mode == "BLACKOUT":
-        win_rate = blackout / bw_votes
-        dominant = blackout > whiteout
+        win_rate = mtg_blackout / bw_votes
+        dominant = mtg_blackout > mtg_whiteout
     else:  # WHITEOUT
-        win_rate = whiteout / bw_votes
-        dominant = whiteout > blackout
+        win_rate = mtg_whiteout / bw_votes
+        dominant = mtg_whiteout > mtg_blackout
     if win_rate * 100 < pct:
         return False, (line, win_rate, mode, False,
                        f"win {win_rate * 100:.0f}% < {pct}%")
     if not dominant:
-        if blackout == whiteout:
+        if mtg_blackout == mtg_whiteout:
             reason = "no dominant pattern (tie)"
         else:
             other = "WHITEOUT" if mode == "BLACKOUT" else "BLACKOUT"
@@ -285,7 +353,12 @@ def filter_one_line(db, line, days, pct, today, mode="OTC"):
         db, line["asset"], line["hhmm"], line["direction"], days, today)
     if win_rate is None:
         return False, (line, None, None, False, "no data")
-    pattern, t1_calls, t1_puts, _blackout, _whiteout = pat
+    # Fix 67: win_rate is MTG1-aware now (M1 wins + MTG1
+    # recoveries) — the pattern check below still uses the
+    # M1-based dominant pattern, and the trend check is
+    # unchanged; only the win% gate moved to MTG1.
+    pattern, t1_calls, t1_puts, _blackout, _whiteout, \
+        _mtg_blackout, _mtg_whiteout = pat
     # Pattern check: the line's direction must match the
     # direction the dominant Blackout/Whiteout pattern predicts.
     pattern_ok = True

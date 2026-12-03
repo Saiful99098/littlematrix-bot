@@ -245,6 +245,28 @@ def _ensure_premium_days_column():
         pass  # a failed migration must never break the bot
 
 
+def _ensure_al_wl_columns():
+    """Add the all-time Auto Live win/loss columns to users
+    (Fix 68, My Status). Same tolerant pattern as matrix_coins:
+    a migration failure must never break the bot. Counting
+    starts with Fix 68 — users with older signals show 0/0."""
+    try:
+        if _backend() == "postgres":
+            _execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS al_wins INTEGER NOT NULL DEFAULT 0")
+            _execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS al_losses INTEGER NOT NULL DEFAULT 0")
+        else:
+            for _col in ("al_wins", "al_losses"):
+                try:
+                    _execute(f"ALTER TABLE users ADD COLUMN {_col} INTEGER NOT NULL DEFAULT 0")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column" not in str(exc):
+                        raise
+    except Exception:
+        import logging
+        logging.getLogger("littlematrix.database").warning(
+            "al_wins/al_losses column migration failed", exc_info=True)
+
+
 def _connect():
     global _CONN
     if _CONN is not None:
@@ -268,6 +290,7 @@ def _connect():
     _ensure_auto_min_wr_column()
     _ensure_menu_started_at_column()
     _ensure_premium_days_column()
+    _ensure_al_wl_columns()
     return _CONN
 
 
@@ -634,6 +657,40 @@ def get_coin_balance(telegram_id):
     except Exception:
         return 0
     return int(row[0]) if row and row[0] is not None else 0
+
+
+def record_al_result(telegram_id, outcome):
+    """Count one Auto Live result toward the user's all-time
+    win/loss (Fix 68, My Status). WIN / WIN_MTG1 = win, LOSS =
+    loss; DOJI and anything else is not counted — the same rule
+    as the Checker accuracy. Never raises; a DB error drops the
+    count rather than breaking the result flow."""
+    if outcome not in ("WIN", "WIN_MTG1", "LOSS"):
+        return
+    try:
+        get_or_create_user(telegram_id)
+        col = "al_wins" if outcome in ("WIN", "WIN_MTG1") else "al_losses"
+        _execute(f"UPDATE users SET {col} = COALESCE({col}, 0) + 1 "
+                 "WHERE telegram_id=?", (telegram_id,))
+    except Exception:
+        pass
+
+
+def get_al_wl(telegram_id):
+    """(wins, losses) — the user's all-time Auto Live results
+    (Fix 68, My Status). (0, 0) when nothing has been counted
+    yet: counting started with Fix 68, signals from before it
+    show 0."""
+    get_or_create_user(telegram_id)
+    try:
+        row = _execute("SELECT al_wins, al_losses FROM users "
+                       "WHERE telegram_id=?",
+                       (telegram_id,)).fetchone()
+    except Exception:
+        return 0, 0
+    if not row:
+        return 0, 0
+    return int(row[0] or 0), int(row[1] or 0)
 
 
 def add_coins(telegram_id, amount):
