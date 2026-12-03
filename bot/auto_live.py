@@ -433,8 +433,20 @@ async def _send_signal(bot, db, uid, asset, minute_key, direction, now,
     # (auto_live_sent) — best-effort, never breaks the send.
     # Duplicates (same signal to many users / channels) are
     # ignored by the store — one row per signal.
+    # Fix 77: the payout live at send time rides along (None
+    # when the payouts table has no row for this asset).
     try:
-        db.record_auto_live_sent(minute_key[:10], asset, hhmm, direction)
+        payout = None
+        try:
+            for a, p, _o, _u in db.get_payouts():
+                if candles_db.normalize_asset_name(a) == \
+                        candles_db.normalize_asset_name(asset):
+                    payout = int(round(p)) if p is not None else None
+                    break
+        except Exception:
+            payout = None
+        db.record_auto_live_sent(minute_key[:10], asset, hhmm, direction,
+                                 payout=payout)
     except Exception as exc:
         logger.info("auto live: record sent failed (ignored): %s", exc)
     logger.info("auto live: signal %s %s %s to %s",

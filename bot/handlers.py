@@ -38,9 +38,11 @@ from . import (auto_live, binance_pay, candles_db, collector, config,
                database, learning, live_stream, quotex_client, referral)
 from .chart import draw_candles_png, draw_trend_png
 from .checker import (build_lookup, check_signals, dot_date,
-                      format_check_results, parse_checker_date,
-                      parse_signal_line, split_message)
+                      final_checker_result, format_check_results,
+                      parse_checker_date, parse_signal_line,
+                      split_message)
 from .filters import (
+    _today_t1_direction,
     filter_signals_by_db,
     format_filter_body,
     format_filter_summary,
@@ -360,24 +362,6 @@ def _status_usage_rows(user_id):
         return []
 
 
-def _status_row(emoji_key, label, value, width):
-    """One My Status row (Fix 72 refinement, owner 2026-12-03
-    12:18): the premium emoji sits OUTSIDE the monospace
-    segment (a <tg-emoji> tag does not render inside <code>),
-    then label + value go in ONE inline <code> segment so the
-    │ column aligns. Telegram text is proportional, so
-    space-padding a plain line would zigzag the │ (labels have
-    different lengths); inside <code> the font IS monospace,
-    so the padded label puts │ at the same character column
-    in every row. `width` is the ONE shared label width for
-    BOTH sections (longest label across both, floored at
-    "Futures Signal OTC") so the │ sits at the same x in both
-    quotes — and in the admin's single quote too. No <pre>
-    (rejected in Fix 68); labels are not bold — <b> is not
-    parsed inside <code>."""
-    return f"{pe(emoji_key)} <code>{label:<{width}} │ {value}</code>"
-
-
 def _status_quote(lines):
     """One My Status SECTION as a single quote (Fix 72): the
     given lines (header + rows) joined with a divider line
@@ -399,13 +383,7 @@ def _my_status_text(user_id, first_name=""):
     PROFILE section (header + 8 rows), quote 2 = the TODAY'S
     USAGE section (header + 10 rows) — each section in its OWN
     single <blockquote>, rows separated by divider lines inside
-    the quote. Refinement (owner 2026-12-03 12:18/12:20): each
-    row is `label │ value` with ONE shared vertical │ column
-    down both boxes — the label padded in an inline <code>
-    segment (monospace, so the │ aligns; plain proportional
-    text would zigzag), the shared width taken from the
-    longest label across BOTH sections ("Futures Signal OTC").
-    NOT one quote wrapping the whole message, NOT
+    the quote. NOT one quote wrapping the whole message, NOT
     one quote per row (Fix 70's per-row quotes failed live:
     20 closing quote marks). Every row's premium emoji is a
     REAL pe() <tg-emoji> tag INSIDE its section quote — not
@@ -419,7 +397,16 @@ def _my_status_text(user_id, first_name=""):
     section (existing rule). No 'Official Website' row — there
     is no website; Contact is @LittleMatrix instead. Never
     raises; on a DB error the affected numbers fall back to
-    0 / '—'."""
+    0 / '—'.
+
+    Fix 75 (owner 2026-12-03 18:31): rows are PLAIN TEXT —
+    `{pe} <b>Label</b>: value` (the Fix 69 style), NO
+    <code> anywhere. The Fix 72 vertical │ column is DROPPED
+    with it: the │ could only align inside a monospace
+    <code> segment, and the owner disliked the monospace look
+    (live screenshot 2026-12-03 17:26). Do NOT try to fake the
+    alignment with spaces — proportional text zigzags. Labels
+    are bold again now that they are outside <code>."""
     try:
         u = database.get_or_create_user(user_id, "")
     except Exception:
@@ -461,19 +448,10 @@ def _my_status_text(user_id, first_name=""):
         ("message", "Contact", "@LittleMatrix"),
     ]
     usage_rows = _status_usage_rows(user_id)
-    # ONE shared │ column for both quotes: the longest label
-    # across BOTH sections, floored at "Futures Signal OTC"
-    # (18) so the admin's single quote lines up with the free
-    # view too (owner refinement 2026-12-03 12:20).
-    width = max(
-        [len(label) for _k, label, _v in profile_rows]
-        + [len(label) for _k, label, _v in (usage_rows or [])]
-        + [len("Futures Signal OTC")]
-    )
     lines = [
         _status_quote(
             [f"{pe('crown')}{pe('diamond')} MY PROFILE — {name}"]
-            + [_status_row(k, lbl, val, width)
+            + [f"{pe(k)} <b>{lbl}</b>: {val}"
                for k, lbl, val in profile_rows]
         ),
     ]
@@ -481,7 +459,7 @@ def _my_status_text(user_id, first_name=""):
         lines.append("")
         lines.append(_status_quote(
             [f"{pe('chart')} <b>TODAY'S USAGE</b>"]
-            + [_status_row(k, lbl, val, width)
+            + [f"{pe(k)} <b>{lbl}</b>: {val}"
                for k, lbl, val in usage_rows]
         ))
     return "\n".join(lines)
@@ -925,27 +903,46 @@ def back_keyboard():
 def _checker_result_keyboard(has_losses):
     """The keyboard under a checker result: a SHOW LOSS CANDLE
     button (only when the list has final losses — the owner,
-    2026-11-28) above the Back button."""
+    2026-11-28) and, below it, a SHOW PAYOUT button (Fix 77,
+    same condition — the payout list shows only the losses)
+    above the Back button."""
     rows = []
     if has_losses:
         rows.append([_btn("SHOW LOSS CANDLE", "checker_loss_candles",
                           icon="asset")])
+        rows.append([_btn("SHOW PAYOUT", "checker_show_payout",
+                          icon="money")])
     rows.append([_btn("Back to Menu", "menu_main", icon="back")])
     return InlineKeyboardMarkup(rows)
 
 
+def _final_result(r):
+    """Fix 78: the COUNTED result of one checker entry — the
+    shared final_checker_result, so the summary (computed in
+    check_signals), the loss lists below and the Fix 76 store
+    hook can never disagree again (the 7-vs-6 bug: the summary
+    counted MTG1-DOJI lines as LOSS while the list excluded
+    them). Entries built by check_signals carry "final";
+    anything older falls back to recomputing from result +
+    mtg1 — an entry carries "mtg1" only when MTG mode was on
+    for that LOSS entry, so its presence IS the mode flag."""
+    if r.get("final"):
+        return r["final"]
+    return final_checker_result(r["result"], r.get("mtg1"),
+                                "mtg1" in r)
+
+
 def _checker_losses(results):
     """The final LOSS entries of a checker run (the owner,
-    2026-11-28): M1 losses in non-MTG mode; in MTG mode a loss
-    only when the MTG1 minute lost too (an MTG1 WIN or DOJI is not
-    a loss). DOJI and NO DATA are never losses. Returns a list of
+    2026-11-28): the COUNTED losses (Fix 78) — M1 losses in
+    non-MTG mode; in MTG mode ONLY M1 LOSS + MTG1 LOSS (an
+    MTG1 WIN is a counted WIN, an MTG1 DOJI a counted DOJI).
+    DOJI and NO DATA are never losses. Returns a list of
     {asset, hhmm, direction} (direction is the expected direction
     for directionless Blackout/Whiteout lines)."""
     losses = []
     for r in results:
-        if r["result"] != "LOSS":
-            continue
-        if r.get("mtg1") in ("WIN", "DOJI"):
+        if _final_result(r) != "LOSS":
             continue
         losses.append({
             "asset": r["asset"],
@@ -953,6 +950,63 @@ def _checker_losses(results):
             "direction": r.get("direction") or r.get("_expected") or "—",
         })
     return losses
+
+
+def _checker_payout_losses(results):
+    """Fix 77: the final LOSS entries for the SHOW PAYOUT list —
+    the SAME counted-loss rule as _checker_losses (Fix 78:
+    M1 losses in non-MTG mode; in MTG mode only M1 LOSS +
+    MTG1 LOSS — an MTG1 WIN is a counted WIN, an MTG1 DOJI a
+    counted DOJI). Returns {asset, hhmm, direction, expected}:
+    `direction` is the PRINTED direction (None for
+    directionless Blackout/Whiteout lines — they print with NO
+    CALL/PUT, the mode's existing line shape); `expected` is the
+    derived direction used as the DB lookup key for the payout
+    stored at check time (None when no direction is derivable —
+    that line then shows '—', never a made-up number)."""
+    losses = []
+    for r in results:
+        if _final_result(r) != "LOSS":
+            continue
+        losses.append({
+            "asset": r["asset"],
+            "hhmm": r["hhmm"],
+            "direction": r.get("direction"),
+            "expected": r.get("direction") or r.get("_expected"),
+        })
+    return losses
+
+
+def _format_payout_list(losses, payouts):
+    """Fix 77: the SHOW PAYOUT text (mockup layout). Title +
+    one monospace line per loss: red premium ❌ OUTSIDE the
+    <code> (tg-emoji does not render inside <code>), signal
+    left, payout right. The payout token is right-aligned in a
+    4-char field (' 75%', '100%', '   —') and the signal prefix
+    is padded to the LONGEST prefix in this list + 2 spaces, so
+    every % sits at ONE shared character index and no line
+    wraps (lines are ~31 chars max). BW lines print with NO
+    direction. Missing payout -> '—' in the same column, NEVER
+    a made-up number. `payouts` maps (asset, hhmm, direction)
+    -> payout % (see get_stored_payouts)."""
+    prefixes = []
+    for loss in losses:
+        prefix = f"{loss['asset']},{loss['hhmm']} M1"
+        if loss.get("direction"):
+            prefix += f" {loss['direction']}"
+        prefixes.append(prefix)
+    width = max((len(p) for p in prefixes), default=0) + 2
+    lines = ["<b>LOSS SIGNALS — PAYOUT</b>"]
+    for loss, prefix in zip(losses, prefixes):
+        payout = payouts.get((
+            candles_db.normalize_asset_name(loss["asset"]),
+            loss["hhmm"],
+            loss.get("expected"),
+        ))
+        token = f"{payout}%" if payout is not None else "—"
+        lines.append(
+            f"{pe('cross')} <code>{prefix:<{width}}{token:>4}</code>")
+    return "\n".join(lines)
 
 
 def _generated_line():
@@ -2556,6 +2610,29 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await context.bot.send_photo(
                 chat_id=chat_id, photo=png, caption=caption)
         return
+    if data == "checker_show_payout":
+        # Fix 77: SHOW PAYOUT — only this list's LOSS signals,
+        # each with the payout stored at check time. A loss with
+        # no stored payout shows '—' in the same column, never a
+        # made-up number. Sent as new message(s) — the result
+        # message stays untouched; split_message cuts at line
+        # boundaries so no <code> line is ever broken.
+        losses = context.user_data.get("checker_payout_losses", [])
+        loss_date = context.user_data.get("checker_loss_date")
+        if not losses or not loss_date:
+            await query.answer("No loss signals to show payout for.")
+            return
+        await query.answer()
+        try:
+            payouts = _db().get_stored_payouts(loss_date, "checker")
+        except Exception:
+            payouts = {}
+        for part in split_message(
+                _format_payout_list(losses, payouts)):
+            await context.bot.send_message(
+                chat_id=update.effective_chat.id,
+                text=part, parse_mode="HTML")
+        return
     if data == "menu_market":
         await _show_analysis_picker(query, context, "market")
         return
@@ -3616,6 +3693,20 @@ def _learn_annotate(signals, db, days, pct):
         s["_learn_score"] = score if score is not None else 0.0
 
 
+def _live_payouts(db):
+    """Fix 77: {normalized asset: payout %} from the payouts
+    table (the collector's live snapshot, one tiny SELECT).
+    Empty / error -> {} — payouts stay unknown, never fake.
+    Used by the Fix 71/76 store helpers so every stored
+    signal carries the payout live at its own time."""
+    try:
+        return {candles_db.normalize_asset_name(a):
+                (int(round(p)) if p is not None else None)
+                for a, p, _o, _u in db.get_payouts()}
+    except Exception:
+        return {}
+
+
 def _store_fs_generated_list(db, signals, gen_date, days, pct):
     """Fix 71: record a generated FS list for the morning
     verifier (fs_generated table). Best-effort — never raises,
@@ -3628,13 +3719,115 @@ def _store_fs_generated_list(db, signals, gen_date, days, pct):
     if not signals:
         return
     try:
-        rows = [(s["asset"], s["hhmm"], s["direction"], days, pct)
-                for s in signals
-                if s.get("asset") and s.get("hhmm") and s.get("direction")]
+        payouts = _live_payouts(db)
+        rows = []
+        for s in signals:
+            if not (s.get("asset") and s.get("hhmm") and s.get("direction")):
+                continue
+            # Fix 77: payout live at generation time, 6th element.
+            rows.append((s["asset"], s["hhmm"], s["direction"], days, pct,
+                         payouts.get(candles_db.normalize_asset_name(
+                             s["asset"]))))
         if rows:
             db.store_fs_generated(gen_date, rows)
     except Exception as exc:
         logger.info("fs_generated store failed (ignored): %s", exc)
+
+
+def _store_checker_results(db, results, check_date):
+    """Fix 76: record Checker outcomes for the morning verifier
+    (checker_backtest_checked table, source 'checker').
+    Best-effort — never raises, so a storage failure can never
+    break the check reply (same fails-open pattern as
+    _store_fs_generated_list). The outcome stored is the FINAL
+    MTG1-aware result (Fix 78): a line that COUNTS as a win
+    (direct M1 win, or M1 loss recovered by MTG1) stores a win;
+    a line that COUNTS as a loss stores a loss; a line that
+    COUNTS as DOJI — an M1 DOJI, or an M1 loss whose MTG1
+    minute was a DOJI — is NOT stored at all (excluded like
+    the Checker excludes it), so learning never learns it as
+    a loss. The (m1_win, mtg1_win) pair keeps the M1/MTG1
+    breakdown; the worker reads the outcome as m1_win OR
+    mtg1_win, which is exactly the final result. DOJI / NO
+    DATA lines are NOT stored. Directionless Blackout/Whiteout
+    lines store their derived direction (the checker's
+    `_expected`, from that date's T-1 candle); a line with no
+    derivable direction is skipped."""
+    if not results:
+        return
+    try:
+        payouts = _live_payouts(db)
+        rows = []
+        for r in results:
+            direction = r.get("direction") or r.get("_expected")
+            if not direction or direction not in ("CALL", "PUT"):
+                continue
+            # Fix 78: the COUNTED result decides — a final DOJI
+            # (M1 DOJI, or M1 LOSS + MTG1 DOJI) is never stored.
+            if _final_result(r) not in ("WIN", "LOSS"):
+                continue
+            if r.get("result") == "WIN":
+                m1_win, mtg1_win = 1, None
+            else:  # M1 LOSS with a counted WIN (MTG1 recovery)
+                   # or a counted LOSS (MTG1 LOSS / NO DATA / off)
+                m1_win = 0
+                mtg1 = r.get("mtg1")
+                mtg1_win = (1 if mtg1 == "WIN"
+                            else (0 if mtg1 is not None else None))
+            # Fix 77: payout live at check time, 7th element.
+            rows.append((r["asset"], r["hhmm"], direction, "checker",
+                         m1_win, mtg1_win,
+                         payouts.get(candles_db.normalize_asset_name(
+                             r["asset"]))))
+        if rows:
+            db.store_checker_backtest_checked(check_date, rows)
+    except Exception as exc:
+        logger.info("checker feedback store failed (ignored): %s", exc)
+
+
+def _store_backtest_lines(db, lines, today, mode):
+    """Fix 76: record every Backtest Lab line checked — kept AND
+    dropped — as a PENDING feedback row for today
+    (checker_backtest_checked table, source 'backtest').
+    Best-effort — never raises, so a storage failure can never
+    break the filter reply. The lines are FUTURE signals for
+    today, so the outcome is not known yet (m1_win / mtg1_win
+    NULL); the nightly worker verifies them against today's
+    candles on the next morning run, exactly like an
+    fs_generated row. Lines WITH a direction store it as-is;
+    directionless Blackout/Whiteout lines store the direction
+    derived from TODAY's T-1 candle (the same derivation the
+    filter uses for its trend check); a line whose direction
+    cannot be derived (today's T-1 missing or DOJI) is
+    skipped — it contributes no feedback either way."""
+    if not lines:
+        return
+    try:
+        mode = (mode or "OTC").upper()
+        payouts = _live_payouts(db)
+        rows = []
+        for line in lines:
+            direction = line.get("direction")
+            if not direction and mode in ("BLACKOUT", "WHITEOUT"):
+                t1 = _today_t1_direction(
+                    db, line["asset"], line["hhmm"], today)
+                if t1 is None:
+                    continue
+                if mode == "BLACKOUT":
+                    direction = "PUT" if t1 == "CALL" else "CALL"
+                else:
+                    direction = t1
+            if not direction or direction not in ("CALL", "PUT"):
+                continue
+            # Fix 77: payout live at check time, 7th element.
+            rows.append((line["asset"], line["hhmm"], direction,
+                         "backtest", None, None,
+                         payouts.get(candles_db.normalize_asset_name(
+                             line["asset"]))))
+        if rows:
+            db.store_checker_backtest_checked(today, rows)
+    except Exception as exc:
+        logger.info("backtest feedback store failed (ignored): %s", exc)
 
 
 def _compute_futures_text_db_in_thread(user_data, start, end,
@@ -5476,12 +5669,21 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             lookup = await _build_checker_lookup(lines, check_date)
         results, summary = check_signals(lines, lookup, check_date,
                                          with_mtg1=with_mtg1, mode=mode)
+        # Fix 76: record the checked outcomes for the morning
+        # verifier (db mode only — production runs db mode; the
+        # live/sample path does not store, like fs_generated).
+        if config.DATA_MODE == "db":
+            _store_checker_results(_base, results, check_date)
         # Loss Candle report (the owner, 2026-11-28): remember the
         # final LOSS entries so the SHOW LOSS CANDLE button below
         # the result can chart them one by one. Only on tap — the
         # charts are never sent automatically.
         losses = _checker_losses(results)
         context.user_data["checker_losses"] = losses
+        # Fix 77: the same losses, with the printed direction kept
+        # separate from the derived one, for the SHOW PAYOUT list.
+        context.user_data["checker_payout_losses"] = \
+            _checker_payout_losses(results)
         context.user_data["checker_loss_date"] = check_date
         result_kb = _checker_result_keyboard(bool(losses))
         # The full list is always shown (the owner, 2026-11-27) — a
@@ -5612,6 +5814,11 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 except Exception:
                     pass
         kept, stats = await _task
+        # Fix 76: record every checked line (kept AND dropped) as
+        # a pending feedback row for today (db mode only — the
+        # live/sample path does not store, like fs_generated).
+        if config.DATA_MODE == "db":
+            _store_backtest_lines(_base, lines, today, mode)
         if _last_shown != 100:
             try:
                 await working.edit_text(

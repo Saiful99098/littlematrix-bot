@@ -120,6 +120,28 @@ def _expected_from_prev(asset, hhmm, candles_by_key, date_str, mode):
     return d  # WHITEOUT keeps the T-1 direction
 
 
+def final_checker_result(result, mtg1, with_mtg1):
+    """Fix 78: the COUNTED result of one checked signal — the
+    ONE function the summary, the loss lists and the Fix 76
+    store hook all use, so the counts can never disagree again
+    (the 7-vs-6 bug: the summary counted MTG1-DOJI lines as
+    LOSS while the loss list excluded them).
+    MTG mode (with_mtg1=True): M1 LOSS + MTG1 WIN -> WIN;
+    M1 LOSS + MTG1 LOSS -> LOSS; M1 LOSS + MTG1 DOJI -> DOJI
+    (excluded from accuracy, exactly like an M1 DOJI). M1 WIN
+    / M1 DOJI / NO DATA are final as-is. MTG1 NO DATA leaves
+    the M1 loss standing (LOSS). Non-MTG mode: the M1 result
+    is final — MTG1 is never consulted."""
+    if not with_mtg1:
+        return result
+    if result == "LOSS":
+        if mtg1 == "WIN":
+            return "WIN"
+        if mtg1 == "DOJI":
+            return "DOJI"
+    return result
+
+
 def check_signals(lines, candles_by_key, date_str, with_mtg1=False,
                   mode="OTC"):
     """Check signal lines against candles.
@@ -137,9 +159,13 @@ def check_signals(lines, candles_by_key, date_str, with_mtg1=False,
     (it carries nothing to check).
     Returns (results, summary).
     results: list of {asset, hhmm, direction, result, actual}
-    result in WIN / LOSS / DOJI / NO DATA. direction is None for
+    result in WIN / LOSS / DOJI / NO DATA (the M1 result).
+    Every entry also carries "final" — the COUNTED result
+    (Fix 78: final_checker_result of the M1 result + MTG1;
+    in Non-MTG mode final == result). direction is None for
     directionless lines (the formatter prints them without CALL/PUT).
-    summary: {total, win, loss, doji, no_data, win_pct}
+    summary: {total, win, loss, doji, no_data, win_pct} — counted
+    on the FINAL results (win_pct = win / (win + loss)).
     """
     results = []
     for line in lines:
@@ -200,19 +226,20 @@ def check_signals(lines, candles_by_key, date_str, with_mtg1=False,
                                         candles_by_key, date_str)
         results.append(entry)
 
-    win = sum(1 for r in results if r["result"] == "WIN")
-    loss = sum(1 for r in results if r["result"] == "LOSS")
-    doji = sum(1 for r in results if r["result"] == "DOJI")
-    no_data = sum(1 for r in results if r["result"] == "NO DATA")
+    # Fix 78: every entry carries its COUNTED result, and the
+    # summary counts those — M1 LOSS + MTG1 WIN counts as WIN,
+    # M1 LOSS + MTG1 DOJI counts as DOJI (excluded from
+    # accuracy). The old recovery adjustment below the counts
+    # is gone: it moved MTG1 wins but left MTG1-DOJI lines as
+    # losses, while the loss list excluded them — the 7-vs-6 bug.
+    for r in results:
+        r["final"] = final_checker_result(
+            r["result"], r.get("mtg1"), with_mtg1)
+    win = sum(1 for r in results if r["final"] == "WIN")
+    loss = sum(1 for r in results if r["final"] == "LOSS")
+    doji = sum(1 for r in results if r["final"] == "DOJI")
+    no_data = sum(1 for r in results if r["final"] == "NO DATA")
     total = len(results)
-    if with_mtg1:
-        # MTG mode: a LOSS recovered by MTG1 counts as a WIN in the
-        # summary (the owner, 2026-11-26) — the MTG1 result IS the
-        # result. An MTG1 DOJI / NO DATA leaves the M1 loss standing.
-        recovered = sum(1 for r in results
-                        if r["result"] == "LOSS" and r.get("mtg1") == "WIN")
-        win += recovered
-        loss -= recovered
     decided = win + loss
     win_pct = round(win / decided * 100, 1) if decided else 0.0
     summary = {"total": total, "win": win, "loss": loss, "doji": doji,

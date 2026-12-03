@@ -23,11 +23,17 @@ statistics (counting + scoring), running on Render.
      and sent Auto Live signals against DB candles (M1 win, else
      MTG1 win on the T+1 candle, same direction — the checker's
      rule), and fold the live outcomes into the scores (60%
-     live + 40% backtest). A slot whose combined score falls
+     live + 40% backtest). Fix 76 adds the third feedback
+     source: Checker / Backtest Lab checked signals
+     (checker_backtest_checked table). Checker rows carry their
+     outcome already (judged at check time); Backtest Lab rows
+     are pending future signals for a date, verified here
+     against that date's candles once the day is complete —
+     exactly like an fs_generated row. All three sources fold
+     through the SAME accumulation and the SAME 60% live +
+     40% backtest weighting. A slot whose combined score falls
      below its setting threshold is DELETED from scores (never
-     its candles). CHECKER / Backtest Lab results are NOT wired
-     — the bot stores no record of them today (reported plainly,
-     not faked).
+     its candles).
   3. Learn — for each setting (days 5/10/15/25/30 x thresholds
      70/80/85/90): per asset x minute x direction, the
      MTG1-aware win% over the window (Fix 65/66 logic, T+1 via
@@ -203,14 +209,30 @@ def _apply_feedback_to_slot(db, asset, minute, direction, wins, votes,
 
 def _verify_yesterday(db, yesterday, now_iso):
     """Morning feedback: verify yesterday's unverified FS lists
-    and Auto Live signals. Returns {fs_checked, fs_wins,
-    fs_losses, al_checked, al_wins, al_losses, slots_updated,
-    slots_deleted}. Rows with no candle (asset off that day, or
-    a gap the backfill has not filled yet) stay unverified —
-    they are retried tomorrow, never counted as losses."""
+    and Auto Live signals, PLUS the Fix 76 Checker / Backtest
+    Lab feedback rows. Returns {fs_checked, fs_wins,
+    fs_losses, al_checked, al_wins, al_losses, cb_checked,
+    cb_wins, cb_losses, slots_updated, slots_deleted}. Rows
+    with no candle (asset off that day, or a gap the backfill
+    has not filled yet) stay unverified — they are retried
+    tomorrow, never counted as losses.
+
+    Checker rows carry their outcome already (m1_win /
+    mtg1_win stored at check time) — they fold straight in,
+    whatever date they were checked on. Backtest Lab rows are
+    pending (both NULL): the outcome is verified here against
+    the candles of their check_date, but only once that day is
+    complete (check_date < today — today is yesterday + 1);
+    a row for a day still in progress stays unverified for
+    the next run. All three sources accumulate into the SAME
+    per-slot (wins, votes) and fold through the same
+    _apply_feedback_to_slot (60% live + 40% backtest)."""
     stats = {"fs_checked": 0, "fs_wins": 0, "fs_losses": 0,
              "al_checked": 0, "al_wins": 0, "al_losses": 0,
+             "cb_checked": 0, "cb_wins": 0, "cb_losses": 0,
              "slots_updated": 0, "slots_deleted": 0}
+    today = (datetime.strptime(yesterday, "%Y-%m-%d").date()
+             + timedelta(days=1)).isoformat()
     # Per-slot accumulation: {(asset, minute, direction): [wins, votes]}
     acc = {}
 
@@ -244,6 +266,29 @@ def _verify_yesterday(db, yesterday, now_iso):
                 stats["al_wins"] += 1
             else:
                 stats["al_losses"] += 1
+    # Fix 76: Checker / Backtest Lab feedback rows. Checker
+    # rows already know their outcome (stored at check time);
+    # backtest rows are pending and get verified here against
+    # their check_date's candles (complete days only).
+    cb_rows = db.get_unverified_checker_backtest()
+    verified_cb = []
+    for check_date, asset, minute, direction, source, m1_win, mtg1_win \
+            in cb_rows:
+        if m1_win is None:
+            if check_date >= today:
+                continue  # day still in progress — retry tomorrow
+            outcome = _verify_outcome(
+                db, asset, check_date, minute, direction)
+        else:
+            outcome = bool(m1_win == 1 or mtg1_win == 1)
+        if _accumulate(asset, minute, direction, outcome):
+            verified_cb.append(
+                (check_date, asset, minute, direction, source))
+            stats["cb_checked"] += 1
+            if outcome:
+                stats["cb_wins"] += 1
+            else:
+                stats["cb_losses"] += 1
     for (asset, minute, direction), (wins, votes) in acc.items():
         updated, deleted = _apply_feedback_to_slot(
             db, asset, minute, direction, wins, votes, now_iso)
@@ -253,12 +298,16 @@ def _verify_yesterday(db, yesterday, now_iso):
         db.mark_fs_verified(yesterday, verified_fs)
     if verified_al:
         db.mark_auto_live_verified(yesterday, verified_al)
+    if verified_cb:
+        db.mark_checker_backtest_verified(verified_cb)
     logger.info("learning-worker: feedback for %s — FS %d checked "
                 "(%d win / %d loss), Auto Live %d checked (%d win / "
+                "%d loss), Checker/Backtest %d checked (%d win / "
                 "%d loss), %d slots updated, %d dropped",
                 yesterday, stats["fs_checked"], stats["fs_wins"],
                 stats["fs_losses"], stats["al_checked"], stats["al_wins"],
-                stats["al_losses"], stats["slots_updated"],
+                stats["al_losses"], stats["cb_checked"], stats["cb_wins"],
+                stats["cb_losses"], stats["slots_updated"],
                 stats["slots_deleted"])
     return stats
 

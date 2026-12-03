@@ -143,6 +143,7 @@ CREATE TABLE IF NOT EXISTS fs_generated (
     direction TEXT NOT NULL,
     days INTEGER NOT NULL,
     threshold INTEGER NOT NULL,
+    payout INTEGER,
     verified INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (gen_date, asset, minute, direction, days, threshold)
 );
@@ -151,9 +152,50 @@ CREATE TABLE IF NOT EXISTS auto_live_sent (
     asset TEXT NOT NULL,
     minute TEXT NOT NULL,
     direction TEXT NOT NULL,
+    payout INTEGER,
     verified INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (sent_date, asset, minute, direction)
 );
+-- Fix 76 (the owner, 2026-12-03) — Checker / Backtest Lab
+-- feedback. Until Fix 76 the morning verifier only knew the
+-- FS lists (fs_generated) and the sent Auto Live signals
+-- (auto_live_sent); Checker and Backtest Lab results were
+-- never stored, so they could not feed learning. This table
+-- records every signal either tool checks, so the worker can
+-- fold the outcomes into the learned scores the same way it
+-- folds FS + Auto Live feedback (60% live + 40% backtest).
+-- One row per (date, asset, minute, direction, source):
+--   source 'checker' — the outcome is KNOWN at check time
+--     (the Checker judged it against that date's candles):
+--     m1_win 1 = M1 win, 0 = M1 loss; mtg1_win 1 = the M1 loss
+--     was recovered by MTG1 (T+1 same direction), 0 = no
+--     recovery, NULL = MTG1 was not asked (Non-MTG mode).
+--     DOJI / NO DATA lines are never stored (excluded like
+--     the Checker excludes them).
+--   source 'backtest' — the line is a FUTURE signal for today
+--     (the Backtest Lab filters lists the user will trade):
+--     the outcome is NOT known yet, so m1_win / mtg1_win are
+--     NULL and verified = 0; the worker verifies the row
+--     against that date's candles on the next morning run,
+--     exactly like an fs_generated row. Rows for a day that is
+--     not complete yet are left unverified and retried
+--     tomorrow, never counted as losses.
+-- `verified` stops a row being folded twice. The 60-day
+-- cleanup prunes this table with the other feedback tables.
+CREATE TABLE IF NOT EXISTS checker_backtest_checked (
+    check_date TEXT NOT NULL,
+    asset TEXT NOT NULL,
+    minute TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    source TEXT NOT NULL,
+    m1_win INTEGER,
+    mtg1_win INTEGER,
+    payout INTEGER,
+    verified INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (check_date, asset, minute, direction, source)
+);
+CREATE INDEX IF NOT EXISTS idx_cb_checked_unverified
+    ON checker_backtest_checked (verified, check_date);
 """
 
 
@@ -327,7 +369,37 @@ class CandleDB:
             cur.executescript(SCHEMA_PAYOUTS)
             cur.executescript(SCHEMA_LEARNING)
             conn.commit()
+        self._ensure_payout_columns()
         return self
+
+    def _ensure_payout_columns(self):
+        """Fix 77: add the `payout` column to the three
+        stored-signal tables on DBs created before this fix
+        (fresh DBs get it from SCHEMA_LEARNING above). Tolerant
+        — Postgres ADD COLUMN IF NOT EXISTS, SQLite try/except
+        duplicate-column (the database.py migration pattern) —
+        a failure only logs, it never breaks startup."""
+        tables = ("fs_generated", "auto_live_sent",
+                  "checker_backtest_checked")
+        try:
+            if self.backend == "postgres":
+                for table in tables:
+                    self._execute(
+                        f"ALTER TABLE {table} "
+                        "ADD COLUMN IF NOT EXISTS payout INTEGER")
+            else:
+                import sqlite3
+                for table in tables:
+                    try:
+                        self._execute(
+                            f"ALTER TABLE {table} "
+                            "ADD COLUMN payout INTEGER")
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column" not in str(exc):
+                            raise
+        except Exception as exc:
+            logger.warning(
+                "candles_db: payout column migration failed: %s", exc)
 
     def ensure_learning_tables(self):
         """Create the Fix 71 learning tables if they are missing
@@ -341,6 +413,7 @@ class CandleDB:
         else:
             cur.executescript(SCHEMA_LEARNING)
             conn.commit()
+        self._ensure_payout_columns()
         return self
 
     # -- helpers ------------------------------------------------------
@@ -1223,22 +1296,29 @@ class CandleDB:
 
     def store_fs_generated(self, gen_date, rows):
         """Record a generated FS list for the morning verifier:
-        rows are (asset, minute, direction, days, threshold).
+        rows are (asset, minute, direction, days, threshold)
+        with an optional 6th element, the payout % recorded
+        at generation time (Fix 77 — None when unknown).
         Duplicates (same list generated twice) are ignored.
         Returns rows written."""
         if not rows:
             return 0
-        data = [(normalize_asset_name(a), m, d, int(days), int(pct))
-                for a, m, d, days, pct in rows]
+        data = []
+        for row in rows:
+            payout = (int(row[5]) if len(row) > 5 and row[5] is not None
+                      else None)
+            data.append((normalize_asset_name(row[0]), row[1], row[2],
+                         int(row[3]), int(row[4]), payout))
         if self.backend == "postgres":
             sql = ("INSERT INTO fs_generated (gen_date, asset, minute, "
-                   "direction, days, threshold) VALUES (?, ?, ?, ?, ?, ?) "
+                   "direction, days, threshold, payout) "
+                   "VALUES (?, ?, ?, ?, ?, ?, ?) "
                    "ON CONFLICT (gen_date, asset, minute, direction, days, "
                    "threshold) DO NOTHING")
         else:
             sql = ("INSERT OR IGNORE INTO fs_generated (gen_date, asset, "
-                   "minute, direction, days, threshold) "
-                   "VALUES (?, ?, ?, ?, ?, ?)")
+                   "minute, direction, days, threshold, payout) "
+                   "VALUES (?, ?, ?, ?, ?, ?, ?)")
         data = [(gen_date,) + r for r in data]
         cur = self._executemany(sql, data)
         return (cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0
@@ -1269,20 +1349,24 @@ class CandleDB:
         return (cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0
                 else len(data))
 
-    def record_auto_live_sent(self, sent_date, asset, minute, direction):
+    def record_auto_live_sent(self, sent_date, asset, minute, direction,
+                              payout=None):
         """Record one sent Auto Live signal for the morning
         verifier. Duplicates (same signal sent to several users /
-        channels) are ignored — one row per signal."""
+        channels) are ignored — one row per signal. `payout` is
+        the live payout % at send time (Fix 77 — None when
+        unknown)."""
         if self.backend == "postgres":
             sql = ("INSERT INTO auto_live_sent (sent_date, asset, minute, "
-                   "direction) VALUES (?, ?, ?, ?) "
+                   "direction, payout) VALUES (?, ?, ?, ?, ?) "
                    "ON CONFLICT (sent_date, asset, minute, direction) "
                    "DO NOTHING")
         else:
             sql = ("INSERT OR IGNORE INTO auto_live_sent (sent_date, asset, "
-                   "minute, direction) VALUES (?, ?, ?, ?)")
+                   "minute, direction, payout) VALUES (?, ?, ?, ?, ?)")
         cur = self._execute(
-            sql, (sent_date, normalize_asset_name(asset), minute, direction))
+            sql, (sent_date, normalize_asset_name(asset), minute, direction,
+                  (int(payout) if payout is not None else None)))
         return (cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0
                 else 1)
 
@@ -1308,6 +1392,90 @@ class CandleDB:
         return (cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0
                 else len(data))
 
+    def store_checker_backtest_checked(self, check_date, rows):
+        """Fix 76: record Checker / Backtest Lab checked signals
+        for the morning verifier. Rows are (asset, minute,
+        direction, source, m1_win, mtg1_win) — source is
+        'checker' (outcome known: m1_win 1/0, mtg1_win 1/0/None)
+        or 'backtest' (pending: both None, the worker verifies
+        them against the candles of check_date) — with an
+        optional 7th element, the payout % recorded at check
+        time (Fix 77 — None when unknown). Duplicates
+        (the same signal checked twice) are ignored. Returns
+        rows written."""
+        if not rows:
+            return 0
+        data = []
+        for row in rows:
+            payout = (int(row[6]) if len(row) > 6 and row[6] is not None
+                      else None)
+            data.append((normalize_asset_name(row[0]), row[1], row[2],
+                         row[3], row[4], row[5], payout))
+        if self.backend == "postgres":
+            sql = ("INSERT INTO checker_backtest_checked (check_date, "
+                   "asset, minute, direction, source, m1_win, mtg1_win, "
+                   "payout) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                   "ON CONFLICT (check_date, asset, minute, direction, "
+                   "source) DO NOTHING")
+        else:
+            sql = ("INSERT OR IGNORE INTO checker_backtest_checked "
+                   "(check_date, asset, minute, direction, source, "
+                   "m1_win, mtg1_win, payout) "
+                   "VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        data = [(check_date,) + r for r in data]
+        cur = self._executemany(sql, data)
+        return (cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0
+                else len(data))
+
+    def get_unverified_checker_backtest(self):
+        """Fix 76: [(check_date, asset, minute, direction, source,
+        m1_win, mtg1_win)] not yet morning-verified, oldest
+        first. Checker rows carry their outcome already;
+        backtest rows carry NULLs until the worker verifies
+        them against the candles."""
+        cur = self._execute(
+            "SELECT check_date, asset, minute, direction, source, "
+            "m1_win, mtg1_win FROM checker_backtest_checked "
+            "WHERE verified = 0 ORDER BY check_date, asset, minute")
+        return [(r[0], r[1], r[2], r[3], r[4],
+                 (int(r[5]) if r[5] is not None else None),
+                 (int(r[6]) if r[6] is not None else None))
+                for r in cur.fetchall()]
+
+    def mark_checker_backtest_verified(self, keys):
+        """Fix 76: mark checker_backtest_checked rows verified
+        (keys are the full (check_date, asset, minute, direction,
+        source) tuples)."""
+        if not keys:
+            return 0
+        cur = self._executemany(
+            "UPDATE checker_backtest_checked SET verified = 1 "
+            "WHERE check_date = ? AND asset = ? AND minute = ? "
+            "AND direction = ? AND source = ?",
+            list(keys))
+        return (cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0
+                else len(keys))
+
+    def get_stored_payouts(self, check_date, source):
+        """Fix 77: {(asset, minute, direction): payout} recorded
+        for one (check_date, source) — the SHOW PAYOUT lookup.
+        Payout is None when the signal was recorded without one
+        (pre-Fix-77 rows, or an asset with no payout snapshot).
+        A missing `payout` column (a DB created before this fix
+        whose migration has not run yet) returns {} instead of
+        raising — the caller then shows —, never a fake number."""
+        try:
+            cur = self._execute(
+                "SELECT asset, minute, direction, payout "
+                "FROM checker_backtest_checked "
+                "WHERE check_date = ? AND source = ?",
+                (check_date, source))
+            return {(r[0], r[1], r[2]):
+                    (int(r[3]) if r[3] is not None else None)
+                    for r in cur.fetchall()}
+        except Exception:
+            return {}
+
     def delete_old_candles(self, cutoff_utc_iso):
         """Delete candles older than the cutoff (Fix 71: the DB
         keeps only the recent 60 days). Returns rows deleted.
@@ -1319,12 +1487,14 @@ class CandleDB:
         return cur.rowcount if cur.rowcount is not None else 0
 
     def prune_old_generated(self, cutoff_date):
-        """Delete fs_generated / auto_live_sent rows older than
-        the cutoff Dhaka date (their candles are gone too, so
-        they can never be verified). Returns rows deleted."""
+        """Delete fs_generated / auto_live_sent /
+        checker_backtest_checked rows older than the cutoff
+        Dhaka date (their candles are gone too, so they can
+        never be verified). Returns rows deleted."""
         total = 0
         for table, col in (("fs_generated", "gen_date"),
-                           ("auto_live_sent", "sent_date")):
+                           ("auto_live_sent", "sent_date"),
+                           ("checker_backtest_checked", "check_date")):
             cur = self._execute(
                 f"DELETE FROM {table} WHERE {col} < ?", (cutoff_date,))
             total += cur.rowcount if cur.rowcount is not None else 0
