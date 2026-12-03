@@ -262,6 +262,37 @@ async def my_chat_member_update(update, context):
             chat.title, chat.id)
 
 
+async def _error_handler(update, context):
+    """Global error handler (Fix 73, 2026-12-03): a plain ~10s
+    Telegram API timeout used to land in the Render log as a full
+    httpx traceback plus a "No error handlers are registered"
+    ERROR — scary-looking, though the bot never crashed (the
+    channel gate fails OPEN, the stream/collector keep running).
+    Telegram API errors now log ONE clean WARNING line, no
+    traceback; anything else still logs at ERROR with its
+    traceback, so real bugs stay visible. Never raises — a
+    logging failure must not break the bot."""
+    try:
+        from telegram.error import TelegramError
+        err = getattr(context, "error", None)
+        ctx = ""
+        try:
+            if update is not None:
+                ctx = f" update_id={getattr(update, 'update_id', '?')}"
+                user = getattr(update, "effective_user", None)
+                if user is not None:
+                    ctx += f" user_id={getattr(user, 'id', '?')}"
+        except Exception:
+            ctx = ""
+        if isinstance(err, TelegramError):
+            logger.warning("telegram api error %s: %s%s",
+                           type(err).__name__, err, ctx)
+        else:
+            logger.error("unexpected error%s: %r", ctx, err, exc_info=err)
+    except Exception:
+        pass
+
+
 def build_application():
     """Build the telegram Application (no polling started here).
 
@@ -303,6 +334,10 @@ def build_application():
     app.add_handler(ChatMemberHandler(my_chat_member_update,
                                       ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_message))
+    # Fix 73 (2026-12-03): global error handler — Telegram API
+    # timeouts log one clean WARNING line instead of a full
+    # traceback + "No error handlers are registered" ERROR.
+    app.add_error_handler(_error_handler)
     return app
 
 

@@ -79,6 +79,13 @@ ADMIN_USER_IDS = {int(x) for x in os.getenv("ADMIN_USER_IDS", "").split(",")
 # Premium payment: Binance Pay ID members send the amount to.
 # Empty = Premium shows "ask the owner" instead.
 BINANCE_PAY_ID = os.getenv("BINANCE_PAY_ID", "").strip()
+# Fix 74 (2026-12-03): Binance Pay auto-verify — the owner's own
+# READ-ONLY Binance Spot API key/secret (SAPI). Read from Render
+# env ONLY, never hardcoded. Without BOTH, auto-verify is inert
+# and Get Premium runs exactly as before (manual admin approval).
+# The key needs "Enable Reading" ONLY — it cannot move funds.
+BINANCE_API_KEY = os.getenv("BINANCE_API_KEY", "").strip()
+BINANCE_API_SECRET = os.getenv("BINANCE_API_SECRET", "").strip()
 USDT_AMOUNT = os.getenv("USDT_AMOUNT", "5").strip() or "5"
 # Join link for the required channel (e.g. https://t.me/+HDiWRJothc5hNTQ9).
 # The Join button uses this link. When empty, the button links to

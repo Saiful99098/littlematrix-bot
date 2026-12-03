@@ -74,14 +74,22 @@ def _setup(db):
     restore function."""
     from bot import candles_db as candles_db_mod
     from bot import config as config_mod
+    from bot import handlers as handlers_mod
     real_get_db = candles_db_mod.get_candle_db
     real_mode = config_mod.DATA_MODE
     candles_db_mod.get_candle_db = lambda: db
     config_mod.DATA_MODE = "db"
+    # Fix 73: the pickers / OTC Board read the shared in-memory
+    # asset cache — a new temp DB is a fresh process: empty the
+    # cache, or the previous test's asset list leaks into this one.
+    handlers_mod._FS_ASSETS_CACHE.update(
+        {"assets": None, "at": 0.0, "refreshing": False})
 
     def restore():
         candles_db_mod.get_candle_db = real_get_db
         config_mod.DATA_MODE = real_mode
+        handlers_mod._FS_ASSETS_CACHE.update(
+            {"assets": None, "at": 0.0, "refreshing": False})
 
     return restore
 

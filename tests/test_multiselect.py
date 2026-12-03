@@ -207,11 +207,18 @@ def _setup(db):
     candles_db_mod.get_candle_db = lambda: db
     config.DATA_MODE = "db"
     handlers.database.get_or_create_user = lambda *a, **k: None
+    # Fix 73: the pickers / OTC Board read the shared in-memory
+    # asset cache — a new temp DB is a fresh process: empty the
+    # cache, or the previous test's asset list leaks into this one.
+    handlers._FS_ASSETS_CACHE.update(
+        {"assets": None, "at": 0.0, "refreshing": False})
 
     def restore():
         candles_db_mod.get_candle_db = real_get_db
         config.DATA_MODE = real_mode
         handlers.database.get_or_create_user = real_user
+        handlers._FS_ASSETS_CACHE.update(
+            {"assets": None, "at": 0.0, "refreshing": False})
 
     return restore
 

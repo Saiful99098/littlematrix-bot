@@ -381,7 +381,8 @@ def filter_one_line(db, line, days, pct, today, mode="OTC"):
     return True, (line, win_rate, pattern, True, "")
 
 
-def filter_signals_by_db(db, lines, days, pct, today=None, mode="OTC"):
+def filter_signals_by_db(db, lines, days, pct, today=None, mode="OTC",
+                         progress=None):
     """Filter parsed signal lines against the DB. Returns
     (kept, stats) where kept is the list of kept line dicts (same
     order as the input) and stats is {"total", "kept", "dropped",
@@ -390,18 +391,25 @@ def filter_signals_by_db(db, lines, days, pct, today=None, mode="OTC"):
     without a direction are only meaningful in BLACKOUT/WHITEOUT
     mode. Fix 37: a kept line keeps its pasted format — a
     Blackout/Whiteout line without a direction keeps
-    direction None (the derived direction is not written back)."""
+    direction None (the derived direction is not written back).
+    `progress` (Fix 73, optional): a dict the filter writes
+    {"done": i, "total": n} into after each line, so a caller
+    running this in a worker thread can poll the progress on the
+    event loop without any Telegram I/O in the thread."""
     today = today or _today_str()
     kept = []
     details = []
     no_data = 0
-    for line in lines:
+    for i, line in enumerate(lines):
         ok, detail = filter_one_line(db, line, days, pct, today, mode)
         if ok:
             kept.append(line)
         elif detail[4] == "no data":
             no_data += 1
         details.append(detail)
+        if progress is not None:
+            progress["done"] = i + 1
+            progress["total"] = len(lines)
     stats = {
         "total": len(lines),
         "kept": len(kept),

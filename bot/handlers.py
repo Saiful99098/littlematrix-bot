@@ -34,14 +34,14 @@ logger = logging.getLogger("littlematrix.handlers")
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
-from . import (auto_live, candles_db, collector, config, database,
-               learning, live_stream, quotex_client, referral)
+from . import (auto_live, binance_pay, candles_db, collector, config,
+               database, learning, live_stream, quotex_client, referral)
 from .chart import draw_candles_png, draw_trend_png
 from .checker import (build_lookup, check_signals, dot_date,
                       format_check_results, parse_checker_date,
                       parse_signal_line, split_message)
 from .filters import (
-    filter_one_line,
+    filter_signals_by_db,
     format_filter_body,
     format_filter_summary,
     parse_line,
@@ -360,32 +360,66 @@ def _status_usage_rows(user_id):
         return []
 
 
-def _status_box(inner):
-    """One My Status row as its own bordered bar (Fix 70): a
-    single <blockquote> around ONE row. Premium emoji DO render
-    inside <blockquote> (unlike <pre>, the Fix 68 lesson), so
-    every row's real pe() tag sits inside its own box."""
+def _status_row(emoji_key, label, value, width):
+    """One My Status row (Fix 72 refinement, owner 2026-12-03
+    12:18): the premium emoji sits OUTSIDE the monospace
+    segment (a <tg-emoji> tag does not render inside <code>),
+    then label + value go in ONE inline <code> segment so the
+    │ column aligns. Telegram text is proportional, so
+    space-padding a plain line would zigzag the │ (labels have
+    different lengths); inside <code> the font IS monospace,
+    so the padded label puts │ at the same character column
+    in every row. `width` is the ONE shared label width for
+    BOTH sections (longest label across both, floored at
+    "Futures Signal OTC") so the │ sits at the same x in both
+    quotes — and in the admin's single quote too. No <pre>
+    (rejected in Fix 68); labels are not bold — <b> is not
+    parsed inside <code>."""
+    return f"{pe(emoji_key)} <code>{label:<{width}} │ {value}</code>"
+
+
+def _status_quote(lines):
+    """One My Status SECTION as a single quote (Fix 72): the
+    given lines (header + rows) joined with a divider line
+    between consecutive lines, all inside ONE <blockquote>.
+    Premium emoji DO render inside <blockquote> (unlike <pre>,
+    the Fix 68 lesson), so every row's real pe() tag sits
+    inside its section quote. The quote still shows ONE closing
+    quote mark (”) at its end — 2 per message, accepted by the
+    owner (Fix 70's 20 per-row quotes showed 20 marks and
+    failed live on Desktop, iOS AND Nicegram)."""
+    divider = "————————————————"
+    inner = f"\n{divider}\n".join(lines)
     return f"<blockquote>{inner}</blockquote>"
 
 
 def _my_status_text(user_id, first_name=""):
-    """My Status as per-row blockquote bars (Fix 70): EACH row in
-    its OWN <blockquote>...</blockquote> — one bordered bar per
-    row, Brazilian screenshot style. Section headings ("MY
-    PROFILE — NAME", "TODAY'S USAGE") stay plain lines outside
-    the blocks. A single blockquote wrapping the whole message
-    is NOT used (rejected by the owner, 2026-12-03 09:02).
-    Every row's premium emoji is a REAL pe() <tg-emoji> tag
-    INSIDE its box — not one missed (the owner, 2026-12-03
-    09:05). Content = the Fix 69 rows, unchanged. The header
+    """My Status as TWO section quotes (Fix 72, owner-confirmed
+    2026-12-03 12:17 after the preview mockup): quote 1 = the MY
+    PROFILE section (header + 8 rows), quote 2 = the TODAY'S
+    USAGE section (header + 10 rows) — each section in its OWN
+    single <blockquote>, rows separated by divider lines inside
+    the quote. Refinement (owner 2026-12-03 12:18/12:20): each
+    row is `label │ value` with ONE shared vertical │ column
+    down both boxes — the label padded in an inline <code>
+    segment (monospace, so the │ aligns; plain proportional
+    text would zigzag), the shared width taken from the
+    longest label across BOTH sections ("Futures Signal OTC").
+    NOT one quote wrapping the whole message, NOT
+    one quote per row (Fix 70's per-row quotes failed live:
+    20 closing quote marks). Every row's premium emoji is a
+    REAL pe() <tg-emoji> tag INSIDE its section quote — not
+    one missed (the owner, 2026-12-03 09:05, re-confirmed
+    12:17). Content = the Fix 69 rows, unchanged. The header
     names the user (Telegram first name, upper-cased like the
     reference; the User ID when there is no name). All-time
-    shows THREE numbers (wins · losses · draws — Fix 69 adds the
-    al_draws column, DOJI counted in the Auto Live hook). The
-    admin sees NO usage section (existing rule). No 'Official
-    Website' row — there is no website; Contact is @LittleMatrix
-    instead. Never raises; on a DB error the affected numbers
-    fall back to 0 / '—'."""
+    shows THREE numbers (wins · losses · draws — Fix 69 adds
+    the al_draws column, DOJI counted in the Auto Live hook).
+    The admin sees ONE quote only (My Profile) — no usage
+    section (existing rule). No 'Official Website' row — there
+    is no website; Contact is @LittleMatrix instead. Never
+    raises; on a DB error the affected numbers fall back to
+    0 / '—'."""
     try:
         u = database.get_or_create_user(user_id, "")
     except Exception:
@@ -415,27 +449,41 @@ def _my_status_text(user_id, first_name=""):
     except Exception:
         joins = 0
     name = (first_name or "").strip().upper() or str(user_id)
-    lines = [
-        f"{pe('crown')}{pe('diamond')} MY PROFILE — {name}",
-        "————————————————",
-        _status_box(f"{pe('info')} <b>User ID</b>: {user_id}"),
-        _status_box(f"{pe('crown')} <b>Account Status</b>: "
-                    f"{'PREMIUM' if premium else 'FREE'}"),
-        _status_box(f"{pe('star')} <b>Plan</b>: "
-                    f"{'Premium — until ' + until if premium else 'Free'}"),
-        _status_box(f"{pe('chart')} <b>All-time</b>: ✅ {wins} · ❌ {losses} · ➖ {draws}"),
-        _status_box(f"{pe('up')} <b>Win rate</b>: {wr_text} {_win_rate_squares(pct or 0)}"),
-        _status_box(f"{pe('money')} <b>Bonus credits</b>: {coins}"),
-        _status_box(f"{pe('party')} <b>Referrals</b>: {joins}"),
-        _status_box(f"{pe('message')} <b>Contact</b>: @LittleMatrix"),
+    profile_rows = [
+        ("info", "User ID", str(user_id)),
+        ("crown", "Account Status", "PREMIUM" if premium else "FREE"),
+        ("star", "Plan",
+         "Premium — until " + until if premium else "Free"),
+        ("chart", "All-time", f"✅ {wins} · ❌ {losses} · ➖ {draws}"),
+        ("up", "Win rate", f"{wr_text} {_win_rate_squares(pct or 0)}"),
+        ("money", "Bonus credits", str(coins)),
+        ("party", "Referrals", str(joins)),
+        ("message", "Contact", "@LittleMatrix"),
     ]
     usage_rows = _status_usage_rows(user_id)
+    # ONE shared │ column for both quotes: the longest label
+    # across BOTH sections, floored at "Futures Signal OTC"
+    # (18) so the admin's single quote lines up with the free
+    # view too (owner refinement 2026-12-03 12:20).
+    width = max(
+        [len(label) for _k, label, _v in profile_rows]
+        + [len(label) for _k, label, _v in (usage_rows or [])]
+        + [len("Futures Signal OTC")]
+    )
+    lines = [
+        _status_quote(
+            [f"{pe('crown')}{pe('diamond')} MY PROFILE — {name}"]
+            + [_status_row(k, lbl, val, width)
+               for k, lbl, val in profile_rows]
+        ),
+    ]
     if usage_rows:
         lines.append("")
-        lines.append(f"{pe('chart')} <b>TODAY'S USAGE</b>")
-        for emoji_key, label, value in usage_rows:
-            lines.append(_status_box(
-                f"{pe(emoji_key)} <b>{label}</b>: {value}"))
+        lines.append(_status_quote(
+            [f"{pe('chart')} <b>TODAY'S USAGE</b>"]
+            + [_status_row(k, lbl, val, width)
+               for k, lbl, val in usage_rows]
+        ))
     return "\n".join(lines)
 
 
@@ -1061,11 +1109,19 @@ _ANALYSIS_TOOLS = {"ai": "AI Signal", "counter": "Candle Scan",
                    "trend": "Trend Scan", "market": "Market Live"}
 
 
-def _analysis_assets():
+async def _analysis_assets():
     """DB assets for the analysis picker: OTC first (sorted), then
-    real-market assets (sorted). Empty when the DB has no candles yet."""
+    real-market assets (sorted). Empty when the DB has no candles yet.
+
+    Fix 73: reads the shared in-memory asset cache (Fix 71) instead
+    of the sync _db().get_assets() on the event loop. The old code
+    paid the full DISTINCT scan on EVERY picker tap (open, page,
+    toggle, SELECT ALL — analysis, Auto Live and channel pickers
+    alike), because the live stream's inserts invalidate the
+    DB-level 60 s cache (Fix 45) constantly. Same list as before,
+    just served from the cache."""
     try:
-        assets = _db().get_assets()
+        assets = await _get_cached_assets()
     except Exception:
         return []
     otc = sorted(a for a in assets if _is_otc(a))
@@ -1109,7 +1165,7 @@ def _analysis_picker_text(tool, page, total_pages, selected=None):
 async def _rerender_an_picker(query, context, tool, warn=False):
     """Re-render the analysis picker in place (same page, updated
     check marks). Used on every toggle tap."""
-    assets = _analysis_assets()
+    assets = await _analysis_assets()
     selected = context.user_data.get("an_selected") or set()
     page = context.user_data.get("an_page", 0)
     kb, page, total_pages = _analysis_picker_keyboard(assets, page, tool, selected)
@@ -1126,7 +1182,7 @@ async def _show_analysis_picker(query, context, tool):
     context.user_data["an_tool"] = tool
     context.user_data["an_selected"] = set()
     context.user_data["an_page"] = 0
-    assets = _analysis_assets()
+    assets = await _analysis_assets()
     if not assets:
         await query.edit_message_text(
             f"{pe('cross')} No candles in the database yet.\n"
@@ -1147,7 +1203,7 @@ async def _show_auto_picker(query, context, page):
     same page — it is re-rendered in place on every tap. The
     selection lives in user_data["autolive_picked"], seeded from the
     saved markets when the picker opens."""
-    assets = _analysis_assets()
+    assets = await _analysis_assets()
     if not assets:
         await query.edit_message_text(
             f"{pe('cross')} No candles in the database yet.\n"
@@ -1293,7 +1349,7 @@ async def _show_sigch_picker(query, context):
     saved assets. Signals only exist for markets picked in Auto
     Live, so only those are ever sent."""
     channel_id = context.user_data.get("sigch_channel")
-    assets = _analysis_assets()
+    assets = await _analysis_assets()
     if not assets:
         await query.edit_message_text(
             f"{pe('cross')} No candles in the database yet.\n"
@@ -1760,6 +1816,33 @@ async def _refresh_fs_assets_cache():
         _FS_ASSETS_CACHE["refreshing"] = False
 
 
+async def _get_cached_assets():
+    """The SHARED asset list for every picker (Fix 73): the same
+    60 s in-memory cache the FS picker got in Fix 71, now also
+    behind the analysis / Auto Live / channel pickers and the OTC
+    Board. A fresh cache returns at once; a stale cache ALSO
+    returns at once and refills in the background; only an empty
+    cache (the first click after startup) waits for one off-loop
+    fetch. This is the Fix 71 fix generalised: the DB-level
+    get_assets() cache (Fix 45) is invalidated on every candle
+    insert, and the live stream inserts constantly — so WITHOUT
+    this cache every picker tap paid the full DISTINCT scan on
+    the event loop. Returns a fresh list copy."""
+    cached = _FS_ASSETS_CACHE["assets"]
+    fresh = (cached is not None
+             and time.monotonic() - _FS_ASSETS_CACHE["at"]
+             < _FS_ASSETS_CACHE_TTL)
+    if cached is None:
+        base = _db()
+        cached = await asyncio.to_thread(
+            _fetch_fs_assets, base.database_url, base.sqlite_path)
+        _FS_ASSETS_CACHE["assets"] = cached
+        _FS_ASSETS_CACHE["at"] = time.monotonic()
+    elif not fresh:
+        asyncio.create_task(_refresh_fs_assets_cache())
+    return list(cached)
+
+
 async def _show_fs_asset_picker(query, context, mode):
     """Show the futures asset picker for `mode` (db or live).
 
@@ -1771,24 +1854,11 @@ async def _show_fs_asset_picker(query, context, mode):
     # login here. If the backfill has not finished yet, the DB
     # may be empty; the picker then shows a message instead.
     if config.DATA_MODE == "db":
-        # Fix 71: render from the asset-list cache — the picker
-        # appears immediately after the mode click, with NO heavy
-        # work on the event loop at click time. A stale cache
-        # renders now and refills in the background; only an empty
-        # cache (first click after startup) waits for one fetch.
-        cached = _FS_ASSETS_CACHE["assets"]
-        fresh = (cached is not None
-                 and time.monotonic() - _FS_ASSETS_CACHE["at"]
-                 < _FS_ASSETS_CACHE_TTL)
-        if cached is None:
-            base = _db()
-            cached = await asyncio.to_thread(
-                _fetch_fs_assets, base.database_url, base.sqlite_path)
-            _FS_ASSETS_CACHE["assets"] = cached
-            _FS_ASSETS_CACHE["at"] = time.monotonic()
-        elif not fresh:
-            asyncio.create_task(_refresh_fs_assets_cache())
-        db_assets = cached
+        # Fix 71: render from the shared asset-list cache — the
+        # picker appears immediately after the mode click, with NO
+        # heavy work on the event loop at click time (see
+        # _get_cached_assets).
+        db_assets = await _get_cached_assets()
         assets = _filter_assets_by_mode(db_assets, mode, bw_market)
         if assets:
             live = False
@@ -2531,7 +2601,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # an_page_<tool>_<page> — re-render the analysis picker page.
         _, _, tool, page = data.split("_")
         context.user_data["an_page"] = int(page)
-        assets = _analysis_assets()
+        assets = await _analysis_assets()
         selected = context.user_data.get("an_selected") or set()
         kb, page, total_pages = _analysis_picker_keyboard(
             assets, int(page), tool, selected)
@@ -2542,7 +2612,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data.startswith("an_all_"):
         # SELECT ALL toggles every market (on, or off when all selected).
         tool = data[len("an_all_"):]
-        assets = _analysis_assets()
+        assets = await _analysis_assets()
         selected = set(context.user_data.get("an_selected") or set())
         if set(assets) <= selected:
             selected = set()
@@ -2573,7 +2643,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not selected:
             await _rerender_an_picker(query, context, tool, warn=True)
             return
-        assets = [a for a in _analysis_assets() if a in selected]
+        assets = [a for a in await _analysis_assets() if a in selected]
         feature = {"ai": "ai_signal", "counter": "candle_scan",
                    "trend": "trend_scan", "market": "market_live"}.get(tool)
         if feature and not _free_feature_allowed(user.id, feature):
@@ -2756,7 +2826,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # SELECT ALL toggles everything (all pages), like the
         # analysis pickers.
         picked = context.user_data.get("autolive_picked") or set()
-        assets = _analysis_assets()
+        assets = await _analysis_assets()
         if len(picked) >= len(assets):
             picked = set()
         else:
@@ -2856,7 +2926,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("Only the owner can use this.")
             return
         picked = context.user_data.get("sigch_picked") or set()
-        assets = _analysis_assets()
+        assets = await _analysis_assets()
         if len(picked) >= len(assets):
             picked = set()
         else:
@@ -2980,16 +3050,24 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["flow"] = "premium_txn"
         pay_id = config.BINANCE_PAY_ID
         if pay_id:
-            pay_text = (f"Pay ${price} via Binance Pay ID:\n"
+            pay_text = (f"Pay ${price} in USDT via Binance Pay ID:\n"
                         f"{html.escape(pay_id)}\n\n")
         else:
             pay_text = "Ask the owner (@LittleMatrix) for the Binance Pay ID.\n\n"
         days_label = "1 day" if days == 1 else f"{days} days"
+        # Fix 74: with Binance auto-verify on, the bot checks the
+        # Order ID itself — no admin wait. Without keys the manual
+        # wording stays exactly as before.
+        if binance_pay.auto_verify_configured():
+            after_text = (f"After paying ${price} in USDT, paste the Order ID "
+                          f"Binance shows you here — the bot verifies it and "
+                          f"your {days_label} Premium starts automatically.")
+        else:
+            after_text = (f"After paying ${price}, paste the transaction ID here. The owner will check and "
+                          f"approve it, then your {days_label} Premium starts.")
         await query.edit_message_text(
             f"{pe('diamond')}{pe('crown')} Blue Fish Prime Premium — ${price} for {days_label} {pe('fire')}\n\n"
-            + pay_text +
-            f"After paying ${price}, paste the transaction ID here. The owner will check and "
-            f"approve it, then your {days_label} Premium starts.",
+            + pay_text + after_text,
             reply_markup=back_keyboard(), parse_mode="HTML")
         return
     if data == "menu_premium":
@@ -3002,11 +3080,19 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
               [_btn("$15 — 15 days Premium", "premium_plan_15", icon="money"),
                _btn("$20 — 1 month Premium", "premium_plan_20", icon="money")],
               [_btn("Back", "menu_main", icon="back")]]
+        # Fix 74: the how-to line follows the verify mode — auto
+        # when the Binance keys are set, manual approval otherwise.
+        if binance_pay.auto_verify_configured():
+            how_text = ("Choose a plan below. Pay the amount in USDT via Binance Pay ID, "
+                        "then paste the Order ID Binance shows you — the bot verifies it "
+                        "and your Premium starts automatically.")
+        else:
+            how_text = ("Choose a plan below. Pay the amount via Binance Pay ID, "
+                        "then paste the transaction ID here — the owner will check "
+                        "and approve it, and your Premium starts.")
         await query.edit_message_text(
             f"{pe('diamond')}{pe('crown')} Get Premium {pe('fire')}\n\n"
-            "Choose a plan below. Pay the amount via Binance Pay ID, "
-            "then paste the transaction ID here — the owner will check "
-            "and approve it, and your Premium starts.",
+            + how_text,
             reply_markup=InlineKeyboardMarkup(kb), parse_mode="HTML")
         return
 
@@ -4210,17 +4296,18 @@ async def _run_market(query, assets=None, context=None):
             "collector has not filled them yet.",
             reply_markup=back_keyboard(), parse_mode="HTML")
         return
-    today = _today_date_str()
     try:
         payouts = {a: p for a, p, _o, _u in _db().get_payouts()}
     except Exception:
         payouts = {}
     sections = []
     for asset in assets:
-        try:
-            candles = _db().get_candles(asset, today)
-        except Exception:
-            candles = []
+        # Fix 73: the last 60 candles are ALL this screen ever
+        # uses (last candle, last 5, 60-candle support/resistance,
+        # EMA/RSI closes) — the old code loaded the FULL day (up
+        # to 1440 rows) per asset, synchronously on the event loop,
+        # for every picked market. Same numbers, ~24x fewer rows.
+        candles = _db_recent_candles(asset, 60)
         if not candles:
             sections.append(f"{display_asset(asset)}: No candles today yet. "
                             "Try again after the next collection.")
@@ -4311,22 +4398,42 @@ async def _run_payouts(query, context=None, user_id=None):
             _PAYOUTS_LOOP[user_id] = {"task": task}
 
 
-def _live_price(asset, today_only=False):
+def _load_live_ticks():
+    """The live_ticks state dict (asset -> last tick), parsed ONCE
+    per board render (Fix 73). The old code re-read + JSON-parsed
+    the whole ticks blob for EVERY asset on the board (~90 parses
+    per render, plus the same again on each 10-second refresh).
+    Returns {} when there is nothing stored. Never raises."""
+    try:
+        raw = _db().get_state("live_ticks")
+        if raw:
+            ticks = json.loads(raw)
+            if isinstance(ticks, dict):
+                return ticks
+    except Exception:
+        pass
+    return {}
+
+
+def _live_price(asset, today_only=False, ticks=None):
     """Live price for one asset: the forming candle's close from
     live_ticks when the stream published one, else the last stored
     candle's close. Returns the price or None. Never raises.
     today_only (the OTC Board, the owner, 2026-11-29): the fallback
     is today's last stored candle only — an asset with no candles
-    today shows a dash, never a stale price from an older day."""
-    try:
-        raw = _db().get_state("live_ticks")
-        if raw:
-            ticks = json.loads(raw)
-            tick = ticks.get(asset) if isinstance(ticks, dict) else None
-            if tick and tick.get("close") is not None:
-                return float(tick["close"])
-    except Exception:
-        pass
+    today shows a dash, never a stale price from an older day.
+    `ticks` (Fix 73): the already-parsed live_ticks dict from
+    _load_live_ticks() — the boards pass it so the blob is parsed
+    once per render instead of once per asset; None loads it here
+    (standalone callers)."""
+    if ticks is None:
+        ticks = _load_live_ticks()
+    tick = ticks.get(asset) if isinstance(ticks, dict) else None
+    if tick and tick.get("close") is not None:
+        try:
+            return float(tick["close"])
+        except Exception:
+            pass
     if today_only:
         # Fix 47 (load test, 2026-11-30): the old code loaded the
         # asset's FULL day (1440 rows) via get_candles() just for
@@ -4368,6 +4475,9 @@ def _payouts_board():
                 "Try again after the next collection.")
         return text, back_keyboard(), False
     shown = rows[:15]
+    # Fix 73: parse the live_ticks blob ONCE for this render and
+    # hand it to _live_price per asset (see _load_live_ticks).
+    ticks = _load_live_ticks()
     now = datetime.now(candles_db.DHAKA).strftime("%H:%M:%S")
     text = (f"{pe('money')} Live Payouts (1M) {pe('dollar')}\n{DIVIDER}\n"
             "Tap a market to see its live detail.\n\n"
@@ -4376,7 +4486,7 @@ def _payouts_board():
     for i in range(0, len(shown), 2):
         row = []
         for a, p, _o, _u in shown[i:i + 2]:
-            price = _live_price(a)
+            price = _live_price(a, ticks=ticks)
             price_txt = _fmt_price(price) if price is not None else "—"
             pct_txt = f"{p:.0f}%" if p is not None else "—"
             label = f"{display_asset(a)} {price_txt} {pct_txt}"
@@ -4439,6 +4549,9 @@ def _otc_board(assets=None):
         payouts = {a: p for a, p, _o, _u in _db().get_payouts()}
     except Exception:
         payouts = {}
+    # Fix 73: parse the live_ticks blob ONCE for this render and
+    # hand it to _live_price per asset (see _load_live_ticks).
+    ticks = _load_live_ticks()
     now = datetime.now(candles_db.DHAKA).strftime("%H:%M:%S")
     text = (f"{pe('chart')}{pe('diamond')} OTC Board — {len(assets)} assets {pe('green')}\n{DIVIDER}\n"
             "Tap a market to see its live detail.\n\n"
@@ -4447,7 +4560,7 @@ def _otc_board(assets=None):
     for i in range(0, len(assets), 2):
         row = []
         for a in assets[i:i + 2]:
-            price = _live_price(a, today_only=True)
+            price = _live_price(a, today_only=True, ticks=ticks)
             price_txt = _fmt_price(price) if price is not None else "—"
             p = payouts.get(a)
             pct_txt = f"{p:.0f}%" if p is not None else "—"
@@ -4571,7 +4684,14 @@ async def _run_otc_board(query, context, user_id=None):
     and stops the moment they navigate away."""
     assets = None
     if config.DATA_MODE == "db":
-        text, markup, has_rows = _otc_board()
+        # Fix 73: the board's asset list comes from the shared
+        # cache (Fix 71) — the old code ran _db().get_assets() on
+        # the event loop here AND again on every 10-second
+        # auto-refresh (the loop entry stored None). The same
+        # list is stored in the loop entry so refreshes reuse it.
+        cached = await _get_cached_assets()
+        assets = [a for a in cached if _is_otc(a)]
+        text, markup, has_rows = _otc_board(assets)
         if not has_rows:
             await query.edit_message_text(
                 f"{pe('chart')}{pe('diamond')} OTC Board {pe('green')}\n{DIVIDER}\n"
@@ -4590,7 +4710,7 @@ async def _run_otc_board(query, context, user_id=None):
                 task = asyncio.create_task(_otc_loop(
                     context.bot, chat_id, query.message.message_id,
                     user_id))
-                _OTC_LOOP[user_id] = {"task": task, "assets": None}
+                _OTC_LOOP[user_id] = {"task": task, "assets": assets}
         return
     if config.DATA_MODE == "live" and config.has_quotex_login():
         try:
@@ -5014,6 +5134,155 @@ async def _build_checker_lookup(lines, date_str):
     return lookup
 
 
+def _build_checker_lookup_sync(lines, date_str, database_url, sqlite_path):
+    """Sync checker-lookup builder for the worker thread (Fix 73):
+    opens its OWN CandleDB connection (Fix 27 pattern — never the
+    shared singleton from a thread) and loads each asset's full
+    day, then merges build_lookup() per asset. Same result as
+    _build_checker_lookup in db mode (DB first, then the
+    data/*.json cache file when the DB has nothing for that
+    asset/date); the thread only reads. `lines` is the pasted
+    list, parsed here exactly like the caller does."""
+    db = candles_db.CandleDB(database_url=database_url,
+                             sqlite_path=sqlite_path)
+    try:
+        lookup = {}
+        assets = set()
+        for line in lines:
+            parsed = parse_signal_line(line)
+            if parsed:
+                assets.add(parsed[0].replace("-", "_"))
+        for asset in sorted(assets):
+            candles = None
+            try:
+                candles = db.get_candles(asset, date_str)
+            except Exception:
+                candles = None
+            if not candles:
+                try:
+                    from pathlib import Path
+                    path = (Path(config.BASE_DIR) / "data"
+                            / f"candles_{asset}_{date_str}.json")
+                    if path.exists():
+                        _, file_candles = load_json_candles(path)
+                        raw = [{"datetime": c["datetime"], "O": c["open"],
+                                "H": c["high"], "L": c["low"],
+                                "C": c["close"]} for c in file_candles]
+                        if raw:
+                            candles = raw
+                except Exception:
+                    candles = None
+            if candles:
+                lookup.update(build_lookup(candles, asset))
+        return lookup
+    finally:
+        db.close()
+
+
+def _filter_backtest_in_thread(lines, days, pct, today, mode,
+                               database_url, sqlite_path, progress):
+    """Sync Backtest Lab filter for the worker thread (Fix 73):
+    opens its OWN CandleDB connection (Fix 27 pattern — never the
+    shared singleton from a thread) and runs filter_signals_by_db
+    on it. Same (kept, stats) as the old inline loop — the filter
+    reports progress into the shared dict, which the loop-side
+    poller turns into bar edits (same 10% steps as before)."""
+    db = candles_db.CandleDB(database_url=database_url,
+                             sqlite_path=sqlite_path)
+    try:
+        return filter_signals_by_db(db, lines, days, pct, today, mode,
+                                    progress=progress)
+    finally:
+        db.close()
+
+
+async def _premium_auto_verify(update, context, user, order_id,
+                              plan_days, plan_price, days_label):
+    """Fix 74: auto-verify a pasted Binance Order ID against the
+    owner's Pay history, then grant premium for exactly the plan
+    days. Rejections keep the flow open so the user can paste
+    again; only a grant closes it. The Order ID is marked spent
+    BEFORE the grant (the UNIQUE constraint is the backstop), so
+    one payment can never buy premium twice."""
+    if not binance_pay.looks_like_order_id(order_id):
+        await update.message.reply_text(
+            f"{pe('warning')} That does not look like a Binance Order ID — "
+            "it is the 18-digit number Binance shows you after paying. "
+            "Copy it again and paste it here.",
+            reply_markup=back_keyboard(), parse_mode="HTML")
+        return
+    if database.is_binance_order_used(order_id):
+        await update.message.reply_text(
+            f"{pe('cross')} This Order ID was already used for a Premium grant — "
+            "one payment buys Premium once. If you paid again, paste the NEW Order ID.",
+            reply_markup=back_keyboard(), parse_mode="HTML")
+        return
+    working = await update.message.reply_text(
+        f"{pe('hourglass')} Checking your payment with Binance… {pe('diamond')}",
+        parse_mode="HTML")
+    try:
+        result = await asyncio.to_thread(
+            binance_pay.verify_payment, order_id, plan_price,
+            pay_id=config.BINANCE_PAY_ID)
+    except Exception as exc:
+        result = {"ok": False, "reason": "check_failed",
+                  "detail": f"Check failed: {exc}", "tx": None}
+    if result["reason"] == "check_failed":
+        await working.edit_text(
+            f"{pe('warning')} Binance did not answer just now — nothing was charged or granted. "
+            "Wait a minute and paste the Order ID again.",
+            reply_markup=back_keyboard(), parse_mode="HTML")
+        return
+    if not result["ok"]:
+        hint = ""
+        if result["reason"] == "wrong_amount":
+            hint = (" If you paid a different plan's amount, pick that plan "
+                    "and paste this same Order ID again.")
+        await working.edit_text(
+            f"{pe('cross')} Payment not verified: {result['detail']}{hint} "
+            "Check the Order ID and amount, paste it again, or contact @LittleMatrix.",
+            reply_markup=back_keyboard(), parse_mode="HTML")
+        return
+    tx = result.get("tx") or {}
+    # Fix 74 (research update): the same payment must never grant
+    # twice under a different pasted ID — a direct grant's
+    # transactionId, or a fallback grant's row, is spent for every
+    # future paste, whichever ID the next paste carries.
+    tx_id = str(tx.get("transactionId") or "").strip()
+    if tx_id and database.is_binance_tx_used(tx_id):
+        await working.edit_text(
+            f"{pe('cross')} This payment was already used for a Premium grant — "
+            "one payment buys Premium once. If you paid again, paste the NEW Order ID.",
+            reply_markup=back_keyboard(), parse_mode="HTML")
+        return
+    marked = database.mark_binance_order_used(
+        order_id, user.id, plan_price, plan_days,
+        amount=str(tx.get("amount") or ""),
+        currency=str(tx.get("currency") or ""),
+        transaction_id=str(tx.get("transactionId") or ""))
+    if not marked:
+        await working.edit_text(
+            f"{pe('cross')} This Order ID was already used for a Premium grant — "
+            "one payment buys Premium once. If you paid again, paste the NEW Order ID.",
+            reply_markup=back_keyboard(), parse_mode="HTML")
+        return
+    until = database.grant_premium(user.id, days=plan_days)
+    context.user_data["flow"] = None
+    await working.edit_text(
+        f"{pe('crown')}{pe('diamond')} Payment verified — your BLUE FISH PRIME Premium is active for {days_label}! "
+        f"Valid until {until}. {pe('fire')}",
+        reply_markup=back_keyboard(), parse_mode="HTML")
+    for admin_id in config.ADMIN_USER_IDS:
+        try:
+            await context.bot.send_message(
+                chat_id=admin_id,
+                text=(f"Auto-verified Premium: @{user.username or user.id} (id {user.id}) — "
+                      f"${plan_price}, {days_label}, Order ID {html.escape(order_id)}, until {until}."),
+                parse_mode="HTML")
+        except Exception:
+            pass
+
+
 async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Channel posts (the bot is an admin in the channel) carry no
     # user — context.user_data is None and update.message is None —
@@ -5060,7 +5329,7 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         asset = candles_db.normalize_asset_name(text)
         known = []
         try:
-            known = _db().get_assets()
+            known = await _analysis_assets()
         except Exception:
             known = []
         if not asset or (known and asset not in known):
@@ -5191,7 +5460,20 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         check_date = context.user_data.get("checker_date") or _today_date_str()
         with_mtg1 = context.user_data.get("checker_mtg1", False)
         mode = context.user_data.get("checker_mode", "OTC")
-        lookup = await _build_checker_lookup(lines, check_date)
+        # Fix 73: the lookup build loads a FULL day per asset —
+        # seconds of sync DB work that used to run on the event
+        # loop, freezing every other user's buttons while one
+        # list was checked. In db mode it now runs in a worker
+        # thread on its own connection; the pure-Python check
+        # itself stays on the loop (it only reads the lookup).
+        # Non-db modes keep the old async path (unchanged).
+        if config.DATA_MODE == "db":
+            _base = _db()
+            lookup = await asyncio.to_thread(
+                _build_checker_lookup_sync, lines, check_date,
+                _base.database_url, _base.sqlite_path)
+        else:
+            lookup = await _build_checker_lookup(lines, check_date)
         results, summary = check_signals(lines, lookup, check_date,
                                          with_mtg1=with_mtg1, mode=mode)
         # Loss Candle report (the owner, 2026-11-28): remember the
@@ -5304,34 +5586,39 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="HTML")
         from .filters import _today_str
         today = _today_str()
-        kept = []
-        details = []
-        no_data = 0
-        last_shown = -1
-        for i, line in enumerate(lines):
-            # Fix 34: the mode rides along — a Blackout/Whiteout
-            # line without a direction is checked by its T-1
-            # logic. Fix 37: the kept line is shown exactly as
-            # pasted (no derived direction, no marker).
-            ok, detail = filter_one_line(_db(), line, days, pct, today,
-                                         mode)
-            if ok:
-                kept.append(line)
-            elif detail[4] == "no data":
-                no_data += 1
-            details.append(detail)
-            shown = int((i + 1) / len(lines) * 100)
-            if shown - last_shown >= 10 or i == len(lines) - 1:
-                last_shown = shown
+        # Fix 73: the per-line filter does sync DB work for EVERY
+        # line — on the event loop it froze every other user's
+        # buttons for the whole list. It now runs in a worker
+        # thread on its own connection (same filter, same result);
+        # this loop only polls the shared progress dict and edits
+        # the bar (same 10% steps as before).
+        _base = _db()
+        _progress = {"done": 0, "total": len(lines)}
+        _task = asyncio.create_task(asyncio.to_thread(
+            _filter_backtest_in_thread, lines, days, pct, today, mode,
+            _base.database_url, _base.sqlite_path, _progress))
+        _last_shown = -1
+        while not _task.done():
+            await asyncio.sleep(0.25)
+            _shown = (int(_progress["done"]
+                          / max(1, _progress["total"]) * 100)
+                      if _progress["total"] else 0)
+            if _shown - _last_shown >= 10:
+                _last_shown = _shown
                 try:
                     await working.edit_text(
-                        f"{pe('search')} Filtering... {progress_bar(shown)}",
+                        f"{pe('search')} Filtering... {progress_bar(_shown)}",
                         parse_mode="HTML")
                 except Exception:
                     pass
-        stats = {"total": len(lines), "kept": len(kept),
-                 "dropped": len(lines) - len(kept), "no_data": no_data,
-                 "details": details}
+        kept, stats = await _task
+        if _last_shown != 100:
+            try:
+                await working.edit_text(
+                    f"{pe('search')} Filtering... {progress_bar(100)}",
+                    parse_mode="HTML")
+            except Exception:
+                pass
         # Fix 37: no "Backtest Lab Results" title — the pasted
         # header (if any) sits at the top verbatim, then the kept
         # lines in exactly their pasted format, then the summary.
@@ -5381,9 +5668,18 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # that plan. An old flow without a plan defaults to 30.
         plan_days = context.user_data.get("premium_plan_days", 30) or 30
         plan_price = context.user_data.get("premium_plan_price")
-        req_id = database.save_premium_request(
-            user.id, text.strip(), days=plan_days)
+        order_id = text.strip()
         days_label = "1 day" if plan_days == 1 else f"{plan_days} days"
+        # Fix 74: with the Binance keys set AND a plan picked, the
+        # Order ID is verified automatically (no admin wait). Without
+        # keys (or without a plan) the manual flow below runs
+        # EXACTLY as before — save the request, tell the admin.
+        if binance_pay.auto_verify_configured() and plan_price is not None:
+            await _premium_auto_verify(update, context, user, order_id,
+                                      plan_days, plan_price, days_label)
+            return
+        req_id = database.save_premium_request(
+            user.id, order_id, days=plan_days)
         await update.message.reply_text(
             f"{pe('check')}{pe('diamond')} Transaction ID saved. The owner will check and approve it, "
             f"then your {days_label} Premium starts. {pe('crown')}",
@@ -5402,7 +5698,7 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     text=(f"Premium request #{req_id} from "
                           f"@{user.username or user.id} (id {user.id}):\n"
                           f"{plan_line}"
-                          f"{html.escape(text.strip())}"),
+                          f"{html.escape(order_id)}"),
                     reply_markup=kb, parse_mode="HTML")
             except Exception:
                 pass

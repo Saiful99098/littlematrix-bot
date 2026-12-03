@@ -67,6 +67,20 @@ CREATE TABLE IF NOT EXISTS referrals (
     joined_at TEXT,
     coins_awarded INTEGER NOT NULL DEFAULT 5
 );
+-- Fix 74 (2026-12-03): Binance Pay auto-verify — one Order ID
+-- grants premium ONCE, ever (order_id UNIQUE). A second paste of
+-- the same Order ID is rejected, so one payment can never buy
+-- premium twice.
+CREATE TABLE IF NOT EXISTS used_binance_orders (
+    order_id TEXT PRIMARY KEY,
+    telegram_id BIGINT,
+    plan_price INTEGER,
+    plan_days INTEGER,
+    amount TEXT,
+    currency TEXT,
+    transaction_id TEXT,
+    verified_at TEXT
+);
 """
 
 SCHEMA_USERS_SQLITE = """
@@ -105,6 +119,20 @@ CREATE TABLE IF NOT EXISTS referrals (
     invite_link TEXT,
     joined_at TEXT,
     coins_awarded INTEGER NOT NULL DEFAULT 5
+);
+-- Fix 74 (2026-12-03): Binance Pay auto-verify — one Order ID
+-- grants premium ONCE, ever (order_id UNIQUE). A second paste of
+-- the same Order ID is rejected, so one payment can never buy
+-- premium twice.
+CREATE TABLE IF NOT EXISTS used_binance_orders (
+    order_id TEXT PRIMARY KEY,
+    telegram_id INTEGER,
+    plan_price INTEGER,
+    plan_days INTEGER,
+    amount TEXT,
+    currency TEXT,
+    transaction_id TEXT,
+    verified_at TEXT
 );
 """
 
@@ -421,6 +449,56 @@ def save_premium_request(telegram_id, txn_hash, days=30):
         "SELECT id FROM premium_requests WHERE telegram_id=? AND txn_hash=? "
         "ORDER BY id DESC LIMIT 1", (telegram_id, txn_hash)).fetchone()
     return row[0] if row else None
+
+
+def is_binance_order_used(order_id):
+    """Fix 74: True when this Binance Order ID already granted
+    premium once. One payment buys premium once, ever."""
+    row = _execute(
+        "SELECT order_id FROM used_binance_orders WHERE order_id=?",
+        ((order_id or "").strip(),)).fetchone()
+    return row is not None
+
+
+def is_binance_tx_used(transaction_id):
+    """Fix 74: True when this Binance transactionId already
+    granted premium once — under ANY pasted Order ID. A payment
+    claimed once by a fallback match (amount + time) can never
+    be claimed again by pasting its transactionId, and a payment
+    claimed by direct match can never be claimed again by a
+    fallback match on the same row. Empty id = never used."""
+    tx = (transaction_id or "").strip()
+    if not tx:
+        return False
+    row = _execute(
+        "SELECT order_id FROM used_binance_orders "
+        "WHERE transaction_id=?", (tx,)).fetchone()
+    return row is not None
+
+
+def mark_binance_order_used(order_id, telegram_id, plan_price, plan_days,
+                            amount="", currency="", transaction_id=""):
+    """Fix 74: record a Binance Order ID as spent. Returns True
+    when the row was stored, False when the Order ID was already
+    used (the UNIQUE constraint is the backstop against a race —
+    Postgres says 'duplicate key', SQLite says 'UNIQUE
+    constraint failed'). Never raises for a duplicate; other DB
+    errors propagate so a failed mark never looks like a grant."""
+    now = datetime.now().isoformat(timespec="seconds")
+    try:
+        _execute(
+            "INSERT INTO used_binance_orders (order_id, telegram_id, "
+            "plan_price, plan_days, amount, currency, transaction_id, "
+            "verified_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ((order_id or "").strip(), int(telegram_id),
+             int(plan_price), int(plan_days), str(amount),
+             str(currency), str(transaction_id), now))
+    except Exception as exc:
+        msg = str(exc).lower()
+        if "unique" in msg or "duplicate" in msg:
+            return False
+        raise
+    return True
 
 
 def get_premium_request(request_id):

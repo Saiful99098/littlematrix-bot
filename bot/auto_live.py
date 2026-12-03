@@ -20,6 +20,10 @@ also post his own signals to his channel from the dashboard.
 
 Pending signals (sent, result not yet delivered) live in the candle
 DB state, so a restart neither loses them nor double-sends them.
+Fix 73 (2026-12-03): each pending signal records WHERE it was sent
+("dm" + "chats") at send time; its result and its place in a
+5-signal summary go to exactly those destinations — a channel edited
+between the signal and its result can no longer steal or lose one.
 """
 from __future__ import annotations
 
@@ -437,7 +441,8 @@ async def _send_signal(bot, db, uid, asset, minute_key, direction, now,
                 asset, minute_key, direction, uid)
 
 
-async def _send_result(bot, db, sig, outcome, candle, now, extra_chats=()):
+async def _send_result(bot, db, sig, outcome, candle, now, extra_chats=(),
+                     to_dm=True):
     uid, asset = sig["uid"], sig["asset"]
     hhmm = sig["minute"][11:16]
     candles = _recent_chart_candles(db, asset, now)
@@ -475,7 +480,8 @@ async def _send_result(bot, db, sig, outcome, candle, now, extra_chats=()):
             title=f"{display_asset(asset)} {hhmm} M1 {sig.get('direction')}")
     except Exception:
         png = None
-    await _send_photo_or_text(bot, uid, png, caption, "result")
+    if to_dm:
+        await _send_photo_or_text(bot, uid, png, caption, "result")
     for chat_id in extra_chats:
         await _send_photo_or_text(bot, chat_id, png, caption, "result")
     logger.info("auto live: result %s %s %s to %s",
@@ -577,43 +583,61 @@ async def _auto_live_tick(bot, db, now_fn=None):
             logger.info("auto live: dropping result for %s — user turned OFF",
                         sig["uid"])
             continue
-        extra = _extra_chats_for_asset(db, sig["uid"], sig["asset"])
+        # Fix 73 (2026-12-03): destinations are the ones RECORDED
+        # when the signal was sent (pending["chats"] / ["dm"]) —
+        # never recomputed here. Recomputing from the live channel
+        # config mixed destinations: a channel edited between the
+        # signal and its result (1-2 min later) would receive a
+        # result for a signal it never got, or miss the result of
+        # one it did — and its summary would bank the same wrong
+        # set. Pending records written before this fix have no
+        # "chats" key; those fall back to the old recompute.
+        recorded = sig.get("chats")
+        if isinstance(recorded, list):
+            extra = [str(c) for c in recorded]
+        else:
+            extra = _extra_chats_for_asset(db, sig["uid"], sig["asset"])
+        to_dm = sig.get("dm", True)
         try:
             await _send_result(bot, db, sig, outcome, candle, now,
-                               extra_chats=extra)
+                               extra_chats=extra, to_dm=to_dm)
         except Exception as exc:
             logger.warning("auto live: result to %s failed: %s",
                            sig["uid"], exc)
             still_pending.append(sig)
             continue
         # Bank the completed signal; every 5th one sends a summary.
+        # Each destination banks ONLY its own signals: the DM banks
+        # it only when the signal went to the DM, each channel only
+        # when the signal went to that channel (Fix 73).
         entry = {"asset": sig["asset"],
                  "hhmm": sig["minute"][11:16],
                  "date": sig["minute"][:10],
                  "direction": sig.get("direction"),
                  "outcome": outcome}
-        key = str(sig["uid"])
-        entries = history.get(key) or []
-        if not isinstance(entries, list):
-            entries = []
-        entries.append(entry)
-        if len(entries) >= _SUMMARY_SIGNALS:
-            await _send_summary(bot, sig["uid"], entries)
-            history[key] = []
-        else:
-            history[key] = entries
-        # Fix 68: light all-time W/L counting for My Status —
-        # counts from now on (old signals show 0). Only the
-        # USER's own result counts (sig["uid"]); the channel
-        # copies banked below never count toward anyone's W/L.
-        # Fix 69: DOJI counts as a draw (the reference profile
-        # shows wins · losses · draws); the Checker accuracy
-        # still excludes DOJI.
-        try:
-            if users_db is not None:
-                users_db.record_al_result(sig["uid"], outcome)
-        except Exception:
-            pass
+        if to_dm:
+            key = str(sig["uid"])
+            entries = history.get(key) or []
+            if not isinstance(entries, list):
+                entries = []
+            entries.append(entry)
+            if len(entries) >= _SUMMARY_SIGNALS:
+                await _send_summary(bot, sig["uid"], entries)
+                history[key] = []
+            else:
+                history[key] = entries
+            # Fix 68: light all-time W/L counting for My Status —
+            # counts from now on (old signals show 0). Only the
+            # USER's own result counts (sig["uid"]); the channel
+            # copies banked below never count toward anyone's W/L.
+            # Fix 69: DOJI counts as a draw (the reference profile
+            # shows wins · losses · draws); the Checker accuracy
+            # still excludes DOJI.
+            try:
+                if users_db is not None:
+                    users_db.record_al_result(sig["uid"], outcome)
+            except Exception:
+                pass
         # Bank it in each channel this result was sent to (the owner,
         # 2026-11-29): a channel's own 5-signal summary fires at 5,
         # independently per channel — channel A hitting 5 sends a
@@ -711,16 +735,21 @@ async def _auto_live_tick(bot, db, now_fn=None):
             mtg1 = users_db.get_auto_mtg1(uid)
         except Exception:
             mtg1 = False
+        # Fix 73 (2026-12-03): record WHERE this signal went in the
+        # pending record, so its result and summary go to exactly
+        # those destinations — the DM (always) plus the channels
+        # that had this asset selected at send time.
+        extra = _extra_chats_for_asset(db, uid, asset)
         try:
             await _send_signal(bot, db, uid, asset, minute_key, direction,
-                               now, mtg1=mtg1,
-                               extra_chats=_extra_chats_for_asset(db, uid, asset))
+                               now, mtg1=mtg1, extra_chats=extra)
         except Exception as exc:
             logger.warning("auto live: signal to %s failed: %s", uid, exc)
             continue
         still_pending.append({"uid": uid, "asset": asset,
                               "minute": minute_key, "direction": direction,
-                              "mtg1": bool(mtg1)})
+                              "mtg1": bool(mtg1), "dm": True,
+                              "chats": list(extra)})
     _save_pending(db, still_pending)
 
 

@@ -223,9 +223,13 @@ def test_analysis_pickers_use_picked_asset():
     try:
         candles_db_mod.get_candle_db = lambda: db
         config.DATA_MODE = "db"
+        # Fix 73: _analysis_assets reads the shared in-memory
+        # asset cache — empty it so this test sees its own DB.
+        handlers._FS_ASSETS_CACHE.update(
+            {"assets": None, "at": 0.0, "refreshing": False})
         # Picker lists OTC assets first, sorted, with an icon on
         # every button.
-        assets = handlers._analysis_assets()
+        assets = asyncio.run(handlers._analysis_assets())
         assert assets == ["BTCUSD_otc", "ETHUSD_otc"], assets
         kb, page, total = handlers._analysis_picker_keyboard(assets, 0, "ai")
         assert total == 1 and page == 0
@@ -255,6 +259,8 @@ def test_analysis_pickers_use_picked_asset():
     finally:
         candles_db_mod.get_candle_db = real_get_db
         config.DATA_MODE = real_mode
+        handlers._FS_ASSETS_CACHE.update(
+            {"assets": None, "at": 0.0, "refreshing": False})
     print("PASS c) analysis pickers run the picked market, not the default")
 
 
