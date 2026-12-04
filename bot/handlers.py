@@ -213,6 +213,40 @@ def _bot_on_for(user_id):
         return True
 
 
+def _bot_on_for_sync(user_id, database_url, sqlite_path):
+    """Thread-safe Bot ON/OFF check (Fix 81): runs inside
+    asyncio.to_thread, so a slow users/candle DB can never block
+    the event loop on /start or on any tap / typed message (the
+    owner, 2026-12-04 06:47: /start took ~1 min). database.
+    is_premium uses this thread's own users-DB connection
+    (thread-local) and the tier switch is read on a fresh
+    CandleDB connection (Fix 27 pattern) — never the shared
+    singletons from a thread. Same fail-open rules as
+    _bot_on_for."""
+    if _is_admin(user_id):
+        return True
+    try:
+        premium = database.is_premium(user_id)
+    except Exception:
+        premium = False
+    key = _BOT_ON_PREMIUM_KEY if premium else _BOT_ON_FREE_KEY
+    db = candles_db.CandleDB(database_url=database_url,
+                             sqlite_path=sqlite_path)
+    try:
+        return db.get_state(key, "1") != "0"
+    except Exception:
+        return True
+    finally:
+        db.close()
+
+
+async def _bot_on_for_async(user_id):
+    """Awaitable Bot ON/OFF check: the DB work runs off-loop."""
+    base = _db()
+    return await asyncio.to_thread(
+        _bot_on_for_sync, user_id, base.database_url, base.sqlite_path)
+
+
 def _bot_off_text(user_id):
     """The off message for this user's tier (exact wording)."""
     try:
@@ -524,6 +558,100 @@ _ADMIN_DASH = {}
 _ADMIN_DASH_MAX_RUNS = 180  # 10s x 180 = ~30 min
 _ADMIN_DASH_INTERVAL_SECONDS = 10  # patched to ~0.05 in tests
 
+# Fix 81 — Admin Dashboard payload cache (the owner, 2026-12-04
+# 06:47): the 10-second loop ran get_user_stats (a full users
+# scan) SYNCHRONOUSLY on the event loop, plus three get_state
+# reads for the toggle buttons — every cycle. The payload (user
+# counts + the three toggle states) is now fetched OFF-loop on
+# its own connections and cached 60 s, so each loop cycle is an
+# in-memory edit. The toggle taps invalidate the cache, so the
+# re-render after a flip always shows the new state.
+_ADMIN_STATS_CACHE = {"at": 0.0, "payload": None, "refreshing": False}
+_ADMIN_STATS_CACHE_TTL = 60.0
+_ADMIN_DASHBOARD_DEFAULT = {
+    "stats": {"total": 0, "premium": 0, "free": 0, "online": 0},
+    "free_on": True, "premium_on": True, "learn_on": True}
+
+
+def _fetch_admin_dashboard(database_url, sqlite_path):
+    """Sync dashboard payload: user counts (full users-table
+    scan — database.get_user_stats runs on this thread's own
+    users-DB connection, thread-local) + the three toggle states
+    on a fresh CandleDB connection (Fix 27 pattern). Runs inside
+    asyncio.to_thread."""
+    stats = database.get_user_stats()
+    db = candles_db.CandleDB(database_url=database_url,
+                             sqlite_path=sqlite_path)
+    try:
+        free_on = db.get_state(_BOT_ON_FREE_KEY, "1") != "0"
+        premium_on = db.get_state(_BOT_ON_PREMIUM_KEY, "1") != "0"
+        learn_on = learning.is_learning_enabled(db)
+    finally:
+        db.close()
+    return {"stats": stats, "free_on": free_on,
+            "premium_on": premium_on, "learn_on": learn_on}
+
+
+async def _refresh_admin_dashboard_cache():
+    """Background refill of the dashboard cache. Never raises —
+    a failed refresh leaves the stale payload in place."""
+    if _ADMIN_STATS_CACHE["refreshing"]:
+        return
+    _ADMIN_STATS_CACHE["refreshing"] = True
+    try:
+        base = _db()
+        payload = await asyncio.to_thread(
+            _fetch_admin_dashboard, base.database_url, base.sqlite_path)
+        _ADMIN_STATS_CACHE["payload"] = payload
+        _ADMIN_STATS_CACHE["at"] = time.monotonic()
+    except Exception as exc:
+        logger.info("admin dashboard cache refresh failed: %s", exc)
+    finally:
+        _ADMIN_STATS_CACHE["refreshing"] = False
+
+
+async def _get_admin_dashboard_cached():
+    """Dashboard payload: a fresh cache returns at once; a stale
+    cache ALSO returns at once and refills in the background;
+    only an empty cache waits for one off-loop fetch. Never
+    raises — a failed fetch falls back to the stale payload,
+    else the zero/default payload (same fail-open as the old
+    inline reads). Same pattern as _get_cached_assets."""
+    cached = _ADMIN_STATS_CACHE["payload"]
+    fresh = (cached is not None
+             and time.monotonic() - _ADMIN_STATS_CACHE["at"]
+             < _ADMIN_STATS_CACHE_TTL)
+    if cached is None:
+        try:
+            base = _db()
+            cached = await asyncio.to_thread(
+                _fetch_admin_dashboard, base.database_url,
+                base.sqlite_path)
+        except Exception as exc:
+            logger.info("admin dashboard fetch failed: %s", exc)
+            cached = _ADMIN_DASHBOARD_DEFAULT
+        _ADMIN_STATS_CACHE["payload"] = cached
+        _ADMIN_STATS_CACHE["at"] = time.monotonic()
+    elif not fresh:
+        asyncio.create_task(_refresh_admin_dashboard_cache())
+    return cached
+
+
+def _invalidate_admin_dashboard_cache():
+    """Drop the dashboard payload (toggle taps): the next render
+    waits for one fresh off-loop fetch, so it shows the new
+    state instead of the cached one."""
+    _ADMIN_STATS_CACHE["payload"] = None
+    _ADMIN_STATS_CACHE["at"] = 0.0
+    _ADMIN_STATS_CACHE["refreshing"] = False
+
+
+def _reset_admin_dashboard_cache(payload=None, age=0.0):
+    """Tests only: pre-warm (or clear) the dashboard cache."""
+    _ADMIN_STATS_CACHE["payload"] = payload
+    _ADMIN_STATS_CACHE["at"] = time.monotonic() - age
+    _ADMIN_STATS_CACHE["refreshing"] = False
+
 # user_id -> {"task": asyncio.Task} for a running admin gap-fill.
 # Only one gap-fill runs per owner at a time (a second tap is
 # refused) so the bot never logs into Quotex twice for one job.
@@ -542,27 +670,20 @@ def _admin_dashboard_text(stats):
             f"Updated: {now} (Dhaka)")
 
 
-def _admin_dashboard_keyboard(stats):
+def _admin_dashboard_keyboard(stats, free_on=True, premium_on=True,
+                              learn_on=True):
     """The counts themselves are display-only buttons (like the
     payouts grid): tapping one does nothing (admin_stat_noop).
     The Bot ON/OFF rows (the owner, 2026-11-28) flip the per-tier
     switches in the candle DB state; a tier that is OFF shows OFF
-    and its users get the off text instead of any tool."""
-    try:
-        free_on = _db().get_state(_BOT_ON_FREE_KEY, "1") != "0"
-    except Exception:
-        free_on = True
-    try:
-        premium_on = _db().get_state(_BOT_ON_PREMIUM_KEY, "1") != "0"
-    except Exception:
-        premium_on = True
+    and its users get the off text instead of any tool.
+    Fix 81: the toggle states come from the cached dashboard
+    payload — this function does NO DB reads, so the 10-second
+    loop's every cycle is an in-memory edit. The defaults keep
+    the old fail-open behaviour (ON) for direct callers."""
     # Fix 71: the Learning toggle — OFF makes FS ignore the
     # learned scores and run the old logic (the admin's revert
     # switch). Default ON.
-    try:
-        learn_on = learning.is_learning_enabled(_db())
-    except Exception:
-        learn_on = True
     return InlineKeyboardMarkup([
         [_btn(f"Total Users: {stats['total']}", "admin_stat_noop", icon="info"),
          _btn(f"Online Now: {stats['online']}", "admin_stat_noop", icon="green")],
@@ -583,19 +704,24 @@ def _admin_dashboard_keyboard(stats):
 async def _admin_dash_loop(bot, chat_id, message_id, user_id):
     """Re-read the user counts every 10s and edit the dashboard
     message in place. The Updated clock changes on every edit, so
-    Telegram never answers 'Message is not modified'."""
+    Telegram never answers 'Message is not modified'.
+    Fix 81: each cycle renders from the cached dashboard payload
+    (60 s TTL, fetched off-loop) — the loop itself does NO DB
+    work, so a slow users/candle DB can never block the loop."""
     try:
         for _ in range(_ADMIN_DASH_MAX_RUNS):
             await asyncio.sleep(_ADMIN_DASH_INTERVAL_SECONDS)
             entry = _ADMIN_DASH.get(user_id)
             if not entry or entry.get("task") is not asyncio.current_task():
                 return
-            stats = database.get_user_stats()
+            payload = await _get_admin_dashboard_cached()
             try:
                 await bot.edit_message_text(
                     chat_id=chat_id, message_id=message_id,
-                    text=_admin_dashboard_text(stats),
-                    reply_markup=_admin_dashboard_keyboard(stats),
+                    text=_admin_dashboard_text(payload["stats"]),
+                    reply_markup=_admin_dashboard_keyboard(
+                        payload["stats"], payload["free_on"],
+                        payload["premium_on"], payload["learn_on"]),
                     parse_mode="HTML")
             except Exception as exc:
                 logger.info("admin dashboard refresh stopped: %s", exc)
@@ -672,12 +798,17 @@ def _fmt_price(v):
 
 
 async def _run_admin_dashboard(query, context, user_id):
-    """Show the dashboard and start its 10-second refresh loop."""
+    """Show the dashboard and start its 10-second refresh loop.
+    Fix 81: the first render reads the cached dashboard payload
+    (one off-loop fetch when the cache is empty)."""
     _cancel_admin_dash(user_id)
-    stats = database.get_user_stats()
+    payload = await _get_admin_dashboard_cached()
     await query.edit_message_text(
-        _admin_dashboard_text(stats),
-        reply_markup=_admin_dashboard_keyboard(stats), parse_mode="HTML")
+        _admin_dashboard_text(payload["stats"]),
+        reply_markup=_admin_dashboard_keyboard(
+            payload["stats"], payload["free_on"],
+            payload["premium_on"], payload["learn_on"]),
+        parse_mode="HTML")
     task = asyncio.create_task(_admin_dash_loop(
         context.bot, query.message.chat_id, query.message.message_id,
         user_id))
@@ -1785,19 +1916,24 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         started = datetime.now(timezone.utc).timestamp()
         context.user_data["menu_started_at"] = started
         try:
-            database.set_menu_started_at(user.id, started)
+            # Fix 81: users-DB write off-loop (thread-local
+            # connection) — a slow DB must never block /start.
+            await asyncio.to_thread(
+                database.set_menu_started_at, user.id, started)
         except Exception:
             pass
     _cancel_admin_dash(user.id)
     _cancel_payouts_loop(user.id)
     _cancel_otc_loop(user.id)
     _cancel_ai_signal_loop(user.id)
-    database.get_or_create_user(user.id, user.username or "")
+    # Fix 81: get_or_create_user off-loop (same reason).
+    await asyncio.to_thread(
+        database.get_or_create_user, user.id, user.username or "")
     # Bot ON/OFF per tier (the owner, 2026-11-28): when the owner
     # switched the bot off for this user's tier, /start answers
     # with the off text instead of the menu.
-    if not _bot_on_for(user.id):
-        off = _bot_off_text(user.id)
+    if not await _bot_on_for_async(user.id):
+        off = await asyncio.to_thread(_bot_off_text, user.id)
         if update.message:
             await update.message.reply_text(
                 off, reply_markup=_bot_off_keyboard(), parse_mode="HTML")
@@ -2164,9 +2300,11 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             and not data.startswith("premium_reject_")
             and data != "menu_premium"
             and not data.startswith("premium_plan_")
-            and not _bot_on_for(user.id)):
+            # Fix 81: the tier check runs off-loop.
+            and not await _bot_on_for_async(user.id)):
         await query.edit_message_text(
-            _bot_off_text(user.id), reply_markup=_bot_off_keyboard(),
+            await asyncio.to_thread(_bot_off_text, user.id),
+            reply_markup=_bot_off_keyboard(),
             parse_mode="HTML")
         return
 
@@ -2380,6 +2518,9 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     "false" if current != "false" else "true")
             except Exception:
                 pass
+            # Fix 81: drop the cached payload so the re-render
+            # shows the flipped toggle, not the cached one.
+            _invalidate_admin_dashboard_cache()
             await _run_admin_dashboard(query, context, user.id)
             return
         key = (_BOT_ON_FREE_KEY if data == "admin_bot_free"
@@ -2389,6 +2530,9 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             _db().set_state(key, "0" if current != "0" else "1")
         except Exception:
             pass
+        # Fix 81: drop the cached payload so the re-render shows
+        # the flipped toggle, not the cached one.
+        _invalidate_admin_dashboard_cache()
         await _run_admin_dashboard(query, context, user.id)
         return
 
@@ -4829,12 +4973,96 @@ async def _otc_loop(bot, chat_id, message_id, user_id):
             _OTC_LOOP.pop(user_id, None)
 
 
+# ---------------------------------------------------------------------------
+# Fix 81 — Bot Status aggregation OFF the event loop + 60 s cache
+# (the owner, 2026-12-04 06:47: /start took ~1 min — Bot Status
+# Refresh ran COUNT(*) + GROUP BY + DISTINCT over ~4M candles
+# SYNCHRONOUSLY on the event loop, blocking every handler).
+# The aggregation runs in asyncio.to_thread on its OWN CandleDB
+# connection (Fix 27 pattern — never the shared singleton from a
+# thread) and the result is cached 60 s, so a second Refresh
+# within the TTL re-renders from memory and never re-scans the
+# table. Stale-while-fresh is fine for a status display.
+# ---------------------------------------------------------------------------
+_STATUS_CACHE = {"at": 0.0, "summary": None, "refreshing": False}
+_STATUS_CACHE_TTL = 60.0
+
+
+def _fetch_status_summary(database_url, sqlite_path):
+    """Sync Bot Status aggregation on its OWN CandleDB connection.
+    Runs inside asyncio.to_thread. Returns the
+    get_status_summary dict plus the flow-state and learning
+    lines the view shows."""
+    db = candles_db.CandleDB(database_url=database_url,
+                             sqlite_path=sqlite_path)
+    try:
+        s = collector.get_status_summary(db)
+        stopped, resumed = live_stream._load_flow_state(db)
+        ready, enabled, last_run, slots = learning.learning_status(db)
+        s["flow_stopped"] = stopped
+        s["flow_resumed"] = resumed
+        s["learn_ready"] = ready
+        s["learn_enabled"] = enabled
+        s["learn_last_run"] = last_run
+        s["learn_slots"] = slots
+        return s
+    finally:
+        db.close()
+
+
+async def _refresh_status_cache():
+    """Background refill of the Bot Status cache. Never raises —
+    a failed refresh leaves the stale summary in place."""
+    if _STATUS_CACHE["refreshing"]:
+        return
+    _STATUS_CACHE["refreshing"] = True
+    try:
+        base = _db()
+        summary = await asyncio.to_thread(
+            _fetch_status_summary, base.database_url, base.sqlite_path)
+        _STATUS_CACHE["summary"] = summary
+        _STATUS_CACHE["at"] = time.monotonic()
+    except Exception as exc:
+        logger.info("bot status cache refresh failed: %s", exc)
+    finally:
+        _STATUS_CACHE["refreshing"] = False
+
+
+async def _get_status_summary_cached():
+    """Bot Status payload: a fresh cache returns at once; a stale
+    cache ALSO returns at once and refills in the background;
+    only an empty cache (the first view after startup) waits for
+    one off-loop fetch. Same pattern as _get_cached_assets."""
+    cached = _STATUS_CACHE["summary"]
+    fresh = (cached is not None
+             and time.monotonic() - _STATUS_CACHE["at"]
+             < _STATUS_CACHE_TTL)
+    if cached is None:
+        base = _db()
+        cached = await asyncio.to_thread(
+            _fetch_status_summary, base.database_url, base.sqlite_path)
+        _STATUS_CACHE["summary"] = cached
+        _STATUS_CACHE["at"] = time.monotonic()
+    elif not fresh:
+        asyncio.create_task(_refresh_status_cache())
+    return cached
+
+
+def _reset_status_cache(summary=None, age=0.0):
+    """Tests only: pre-warm (or clear) the Bot Status cache."""
+    _STATUS_CACHE["summary"] = summary
+    _STATUS_CACHE["at"] = time.monotonic() - age
+    _STATUS_CACHE["refreshing"] = False
+
+
 async def _run_bot_status(query, context=None):
     """Bot Status view: mode, database, days, per-asset candles,
     last/next collection, Quotex session, live stream, today's
     coverage. DB only — no Quotex login here. The result carries a
-    Refresh button that re-reads the database on demand."""
-    s = collector.get_status_summary(_db())
+    Refresh button that re-reads the database on demand.
+    Fix 81: the aggregation runs off-loop and is cached 60 s —
+    this function does NO DB work on the event loop."""
+    s = await _get_status_summary_cached()
     if config.DATA_MODE == "db":
         mode_text = "Render / Database"
     elif config.DATA_MODE == "live":
@@ -4856,11 +5084,11 @@ async def _run_bot_status(query, context=None):
         stream_line = "not running (stream off or not started yet)"
     # Disconnect detector (the owner, 2026-11-28): which asset's
     # candles just stopped flowing and which just resumed — the
-    # stream stores these transitions in the DB state.
-    try:
-        stopped, resumed = live_stream._load_flow_state(_db())
-    except Exception:
-        stopped, resumed = {}, []
+    # stream stores these transitions in the DB state. Fix 81:
+    # read from the cached payload (fetched off-loop), never from
+    # the loop thread.
+    stopped = s.get("flow_stopped") or {}
+    resumed = s.get("flow_resumed") or []
     stopped_line = (", ".join(f"{display_asset(a)} ({t})"
                               for a, t in sorted(stopped.items()))
                     or "none")
@@ -4868,17 +5096,16 @@ async def _run_bot_status(query, context=None):
                               for a, t in resumed)
                     or "none")
     # Fix 71: last learning run + how many slots learned (or
-    # "not run yet" before the first nightly run). Cheap state
-    # reads on an already-DB-backed screen.
-    try:
-        _ready, _enabled, _last_run, _slots = learning.learning_status(_db())
-        if _last_run:
-            learn_line = (f"last run {_last_run}, {_slots} slots learned"
-                          + ("" if _enabled else " (OFF — admin toggle)"))
-        else:
-            learn_line = "not run yet"
-    except Exception:
-        learn_line = "—"
+    # "not run yet" before the first nightly run). Fix 81: read
+    # from the cached payload (fetched off-loop).
+    _last_run = s.get("learn_last_run")
+    _slots = s.get("learn_slots") or 0
+    _enabled = s.get("learn_enabled", True)
+    if _last_run:
+        learn_line = (f"last run {_last_run}, {_slots} slots learned"
+                      + ("" if _enabled else " (OFF — admin toggle)"))
+    else:
+        learn_line = "not run yet"
     text = (f"{pe('green')}{pe('diamond')} BLUE FISH PRIME • BOT STATUS {pe('sparkle')}\n{DIVIDER}\n"
             f"Mode: {mode_text}\n"
             f"Database: {db_text}\n"
@@ -5521,9 +5748,11 @@ async def text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # user gets the off text instead of any tool — except sending
     # their premium transaction ID, which is how they buy Premium.
     if ((context.user_data or {}).get("flow") != "premium_txn"
-            and not _bot_on_for(update.effective_user.id)):
+            # Fix 81: the tier check runs off-loop.
+            and not await _bot_on_for_async(update.effective_user.id)):
         await update.message.reply_text(
-            _bot_off_text(update.effective_user.id),
+            await asyncio.to_thread(
+                _bot_off_text, update.effective_user.id),
             reply_markup=_bot_off_keyboard(), parse_mode="HTML")
         return
     flow = (context.user_data or {}).get("flow")

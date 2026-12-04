@@ -11,6 +11,7 @@ in Postgres; users belong there too.
 from __future__ import annotations
 
 import sqlite3
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -141,7 +142,37 @@ def _backend():
     return "postgres" if (config.DATABASE_URL or "").strip() else "sqlite"
 
 
+# Fix 81 — one users-DB connection PER THREAD (threading.local),
+# never shared across threads: psycopg2 and sqlite3 connections
+# must not be used from two threads at once, and the bot now runs
+# users-DB calls (get_or_create_user, is_premium, get_user_stats)
+# via asyncio.to_thread, so a slow query can never block the
+# event loop (the owner, 2026-12-04 06:47: /start took ~1 min).
+# Each thread's connection is keyed by (backend, DATABASE_URL or
+# DB_PATH), so the test pattern of swapping config.DB_PATH plus
+# `database._CONN = None` still reconnects: the key changes and
+# the stale connection is closed and rebuilt. `_CONN` stays as a
+# plain module attribute (always None) so those old assignments
+# keep working as harmless no-ops.
+_TLS = threading.local()
 _CONN = None
+
+
+def _conn_key():
+    return (_backend(), config.DATABASE_URL or str(config.DB_PATH))
+
+
+def _reset_connection():
+    """Drop the current thread's users-DB connection (tests +
+    reconnects). The next call re-connects from current config."""
+    conn = getattr(_TLS, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    _TLS.conn = None
+    _TLS.key = None
 
 
 def _ensure_last_seen_column():
@@ -298,21 +329,31 @@ def _ensure_al_wl_columns():
 
 
 def _connect():
-    global _CONN
-    if _CONN is not None:
-        return _CONN
+    key = _conn_key()
+    conn = getattr(_TLS, "conn", None)
+    if conn is not None and getattr(_TLS, "key", None) == key:
+        return conn
+    if conn is not None:
+        # Config was swapped (tests swap DB_PATH) — close the
+        # stale connection before opening the new one.
+        try:
+            conn.close()
+        except Exception:
+            pass
     if _backend() == "postgres":
         import psycopg2
-        _CONN = psycopg2.connect(config.DATABASE_URL)
-        _CONN.autocommit = True
-        cur = _CONN.cursor()
+        conn = psycopg2.connect(config.DATABASE_URL)
+        conn.autocommit = True
+        cur = conn.cursor()
         cur.execute(SCHEMA_USERS_PG)
     else:
         config.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-        _CONN = sqlite3.connect(str(config.DB_PATH))
-        _CONN.execute("PRAGMA journal_mode=WAL")
-        _CONN.executescript(SCHEMA_USERS_SQLITE)
-        _CONN.commit()
+        conn = sqlite3.connect(str(config.DB_PATH))
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(SCHEMA_USERS_SQLITE)
+        conn.commit()
+    _TLS.conn = conn
+    _TLS.key = key
     _ensure_last_seen_column()
     _ensure_matrix_coins_column()
     _ensure_auto_asset_column()
@@ -321,7 +362,7 @@ def _connect():
     _ensure_menu_started_at_column()
     _ensure_premium_days_column()
     _ensure_al_wl_columns()
-    return _CONN
+    return conn
 
 
 def _q(sql):
@@ -333,8 +374,7 @@ def _execute(sql, params=()):
     try:
         return _execute_once(sql, params)
     except _CONNECTION_ERRORS:
-        global _CONN
-        _CONN = None
+        _reset_connection()
         return _execute_once(sql, params)
 
 
