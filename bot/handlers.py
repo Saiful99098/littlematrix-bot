@@ -830,6 +830,12 @@ async def _gap_fill_once(db, date_str, session_factory, assets=None,
         # firing its 3 logins into the block.
         collector.note_login_throttle(config.COLLECTOR_429_RETRY_MINUTES * 60)
         return "rate_limited"
+    except quotex_client.QuotexLoginThrottled as exc:
+        # Fix 87: the throttle activated between _gap_fill_job's
+        # pre-check and this connect() — defer, do not report a
+        # failure. No HTTP request was made.
+        logger.warning("admin gap-fill: login throttled — %s", exc)
+        return "throttled"
     except Exception as exc:
         logger.warning("admin gap-fill: run failed: %s", exc)
         # Fix 84: a login refusal (403) also records the throttle.
@@ -912,6 +918,11 @@ async def _gap_fill_job(bot, chat_id, db=None, session_factory=None,
         if result is None or result == "rate_limited":
             text = (f"{pe('cross')} Gap-fill for {date_str} failed — "
                     "please try again later.")
+        elif result == "throttled":
+            # Fix 87: the throttle activated mid-run — same
+            # message as the pre-check defer above.
+            text = (f"{pe('warning')} Gap-fill skipped — Quotex login is "
+                    "throttled right now, please try again later.")
         elif result == (0, 0, 0):
             # Gaps were found by the scan but the fetches stored
             # nothing — say so honestly instead of "no gaps".

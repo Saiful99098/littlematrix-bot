@@ -43,10 +43,13 @@ d) DB persist/load with the real store: SSID saved to the DB, loaded
    when the file is absent (deploy survival); DB preferred over the
    file when both exist; clear() wipes both.
 e) Throttle harmony: a dead-SSID re-login defers (no login
-   attempted) while Fix 84's throttle is active; once it clears,
-   exactly one full login happens; a throttled connect flows
-   through the collector loop as a plain failed run (one retry
-   after 180s — the 429 rule timing is unchanged, no 10-min rest).
+   attempted) while Fix 84's throttle is active — Fix 87: the
+   top-of-connect() check fires before any client is built, so
+   the dead SSID is not wiped until the throttle clears; once it
+   clears, the saved SSID is tried, rejected, wiped, and exactly
+   one full login happens; a throttled connect flows through the
+   collector loop as a DEFER (no 180s retry — the retry would only
+   defer again — and no 10-min 429 rest).
 f) The checker: a failed full login (403) records the throttle and
    does not loop (exactly two connect attempts total).
 g) Poll-loop auth_status FAILED triggers an immediate reconnect
@@ -292,8 +295,11 @@ def test_db_ssid_store_survives_missing_file():
 
 def test_dead_ssid_relogin_defers_while_throttled():
     """e) While Fix 84's throttle is active, a dead-SSID re-login
-    defers — no full-login client is built — and once the throttle
-    clears, exactly one full login happens."""
+    defers — Fix 87: connect() raises QuotexLoginThrottled at the
+    top, before any client is built or any WS attempt is made, so
+    the dead SSID is NOT wiped yet. Once the throttle clears, the
+    next connect() tries the saved SSID, the WS rejects it, the
+    wipe is persisted, and exactly one full login happens."""
     collector.clear_login_throttle()
     try:
         collector.note_login_throttle(600)
@@ -308,20 +314,23 @@ def test_dead_ssid_relogin_defers_while_throttled():
             raise AssertionError("connect() must defer while throttled")
         except QuotexLoginThrottled:
             pass
-        assert len(clients) == 1, \
-            f"no full-login client may be built while throttled, got {len(clients)}"
-        assert clients[0].connects == 1
-        assert store.clears == 1, "the dead SSID was still wiped"
-        assert store.db is None, "no fresh SSID may be saved"
-        # Throttle cleared: exactly one full login happens.
+        assert len(clients) == 0, \
+            f"no client may be built while throttled, got {len(clients)}"
+        assert store.clears == 0, \
+            "the dead SSID is not wiped until the throttle clears"
+        assert store.db and store.db["token"] == "DEAD-SSID", store.db
+        # Throttle cleared: the saved SSID is tried, rejected,
+        # wiped, and exactly one full login happens.
         collector.clear_login_throttle()
-        session2, clients2 = _checker_session(
-            store, [(True, "ok", AuthStatus.AUTHENTICATED, "FRESH-SSID-2")])
-        assert asyncio.run(session2.connect()) is True
-        assert len(clients2) == 1 and clients2[0].connects == 1
-        assert store.db and store.db["token"] == "FRESH-SSID-2", store.db
-        print("PASS e) dead-SSID re-login defers while throttled, "
-              "exactly one full login after it clears")
+        assert asyncio.run(session.connect()) is True
+        assert len(clients) == 2, \
+            f"expected the dead-SSID attempt + one full login, got {len(clients)}"
+        assert clients[0].connects == 1 and clients[1].connects == 1
+        assert store.clears == 1, "the dead SSID was still wiped"
+        assert store.db and store.db["token"] == "FRESH-SSID", store.db
+        print("PASS e) dead-SSID re-login defers while throttled "
+              "(no client, no wipe yet), exactly one full login "
+              "after it clears")
     finally:
         collector.clear_login_throttle()
 
@@ -354,11 +363,13 @@ class _RecordingSleep:
             raise _StopLoop
 
 
-def test_throttled_connect_keeps_collector_retry_rule():
+def test_throttled_connect_defers_in_collector_loop():
     """e2) A throttled connect flows through the collector loop as
-    a plain failed run: one retry after 180s (the Fix 84 rule —
-    record-but-don't-check is unchanged), NOT a 10-min 429 rest
-    and NOT a crash."""
+    a DEFER (Fix 87 — the old 180s-retry behaviour is GONE by
+    design): _one_run returns "throttled", the loop does NOT retry
+    after 180s (the retry would only defer again — no HTTP
+    request), NOT a 10-min 429 rest, and NOT a crash. The next
+    30-min cycle tries again once the throttle clears."""
     db, tmpdb = _tmp_db()
     session = _ThrottledSession()
     sleep = _RecordingSleep(max_calls=4)
@@ -368,14 +379,17 @@ def test_throttled_connect_keeps_collector_retry_rule():
     except _StopLoop:
         pass
     assert session.connects >= 2, session.connects
-    assert 180 in sleep.sleeps, \
-        f"expected the 180s failed-run retry in {sleep.sleeps}"
+    assert 180 not in sleep.sleeps, \
+        f"a throttled login must not take the 180s retry: {sleep.sleeps}"
     assert 600 not in sleep.sleeps, \
         f"a throttled login must not take the 10-min 429 rest: {sleep.sleeps}"
+    assert all(s == config.COLLECTOR_INTERVAL_SECONDS
+               for s in sleep.sleeps), \
+        f"only the 30-min cycle sleeps expected: {sleep.sleeps}"
     assert not isinstance(QuotexLoginThrottled("x"), QuotexRateLimited), \
         "QuotexLoginThrottled must not be caught as a 429"
-    print("PASS e2) throttled connect keeps the collector's 180s "
-          "retry rule (no 429 rest, no crash)")
+    print("PASS e2) throttled connect defers in the collector loop "
+          "(no 180s retry, no 429 rest, no crash)")
 
 
 def test_failed_full_login_records_throttle_and_does_not_loop():
@@ -446,7 +460,7 @@ if __name__ == "__main__":
     test_dead_ssid_loop_terminates_with_one_full_login()
     test_db_ssid_store_survives_missing_file()
     test_dead_ssid_relogin_defers_while_throttled()
-    test_throttled_connect_keeps_collector_retry_rule()
+    test_throttled_connect_defers_in_collector_loop()
     test_failed_full_login_records_throttle_and_does_not_loop()
     test_poll_loop_returns_at_once_on_auth_failed()
     print("FIX 85 OK — 8/8")

@@ -128,7 +128,18 @@ class QuotexAPI:
         self.candle_generated_all_size_check = defaultdict(dict)
         self.top_list_leader: dict[str, Any] = {}
         self.session_data: dict[str, Any] = {}
-        self.browser = Browser()
+        # Fix 86 (2026-12-04): pass the proxy to the default
+        # Browser. The SSID-reuse path skips authenticate()
+        # (AccountMixin.connect), so api.browser is never replaced
+        # by the proxied Login Browser — without this, _connect_once
+        # reuses a proxy-less session and the WS upgrade goes
+        # DIRECT from Render's datacenter IP. After a full HTTP
+        # login authenticate() still replaces self.browser with the
+        # Login Browser (also proxied), so the full-login path is
+        # unchanged. This also covers api.browser HTTP calls
+        # (send_http_request_v1/v2 — GetHistory/Logout) on the
+        # reuse path.
+        self.browser = Browser(proxies=proxies)
         self.browser.set_headers()
         self.settings = Settings(self)
         self.event_registry = EventRegistry()

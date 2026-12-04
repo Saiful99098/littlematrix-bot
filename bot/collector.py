@@ -60,17 +60,21 @@ _CONNECT_LOCK = asyncio.Lock()
 # the refusal records "do not log in until <monotonic>" here; the
 # user-triggered jobs (Catch-Up, Fill Gaps) check it before they
 # start a new login and defer instead of firing into the block.
-# The stream records its own (longer) cooldown and sleeps it; the
-# 30-minute collector does NOT check it — its login rate is already
-# low (one run per cycle + one retry) and its 429 rule must stay
-# exactly as-is — but its failures DO record the throttle so the
-# user-triggered jobs defer. Catch-Up's own connect loop does NOT
-# record it: one session's 403 must not stop the other two
-# (Fix 56 test f), and recording there would make the next
-# Catch-Up in the same process defer. In-process only
-# (module-level); the stream, collector and handlers share the
-# process, so this covers them. The separate Cron workers
-# (backfill/learning) are other processes and do not share it.
+# The stream records its own (longer) cooldown and sleeps it.
+# Fix 87 (2026-12-04): SharedQuotexSession.connect() ALSO checks
+# it at the top, before the first attempt — so the 30-minute
+# collector's 429 rule and 180s retry now become DEFERS (no HTTP
+# request) while the throttle is still active, instead of firing
+# another full login into the block. A stale/long recording can
+# stall collection until it expires (accepted trade-off). The
+# failures still record the throttle so the user-triggered jobs
+# defer. Catch-Up's own connect loop does NOT record it: one
+# session's 403 must not stop the other two (Fix 56 test f), and
+# recording there would make the next Catch-Up in the same process
+# defer. In-process only (module-level); the stream, collector
+# and handlers share the process, so this covers them. The
+# separate Cron workers (backfill/learning) are other processes
+# and do not share it.
 _LOGIN_THROTTLE_UNTIL = 0.0
 
 
@@ -487,6 +491,21 @@ class SharedQuotexSession:
         self.connected = False
 
     async def connect(self):
+        # Fix 87 (2026-12-04): Quotex is refusing logins right now
+        # (a 403/429 recorded the Fix 84 throttle) — do not fire
+        # another full HTTP login into the block. Defer instead; the
+        # caller (stream backoff / collector cycle / Catch-Up +
+        # Fill Gaps defer) retries once it clears. No HTTP request
+        # is made here, and no client is built. NOTE: this defers
+        # even a saved-SSID WS-only open while the throttle is
+        # active — the quietest possible window for the block to
+        # clear; the saved SSID is tried again on the next connect()
+        # once the throttle expires (and wiped then, if dead).
+        if login_throttle_active():
+            logger.info("collector: login throttled — deferring "
+                        "connect (no login attempted)")
+            raise quotex_client.QuotexLoginThrottled(
+                "login throttled — retry later")
         # QUOTEX_PROXY (if set) routes the HTTP login through the proxy
         # — this is what avoids the 403 on Render's datacenter IP.
         # QUOTEX_HOST (if set) overrides the broker host. Neither value
@@ -1912,22 +1931,38 @@ async def collector_loop(db=None, session_factory=None, sleep=None, bot=None):
             await _capture_payouts(db, session)
             await run_incremental(db, session)
             return True
+        except quotex_client.QuotexLoginThrottled as exc:
+            _safe_set_state(db, "quotex_session",
+                            f"login throttled: {exc}")
+            # Fix 87: Quotex is refusing logins — defer this run
+            # (no HTTP request was made). The loop does NOT retry
+            # after 180s: the retry would only defer again. The
+            # next 30-min cycle tries again once the throttle
+            # clears.
+            logger.info("collector: login throttled — deferring "
+                        "this run")
+            return "throttled"
         except quotex_client.QuotexRateLimited as exc:
             _safe_set_state(db, "quotex_session", f"rate limited (429): {exc}")
             logger.warning("collector: 429 — %s", exc)
             # Fix 84: record the throttle so the user-triggered
             # jobs (Catch-Up, Fill Gaps) defer instead of firing
-            # their own logins into the block. The loop's own 429
-            # rule (rest 10 min, retry once) is unchanged — _one_run
-            # does not check the throttle, so the retry still runs.
+            # their own logins into the block. Fix 87: the loop's
+            # own 429 rule (rest 10 min, retry once) still runs as
+            # a call — but the retry's connect() defers without an
+            # HTTP request while the throttle recorded here is
+            # still active, so the retry becomes a defer.
             note_login_throttle(retry_wait)
             return "rate_limited"
         except Exception as exc:
             _safe_set_state(db, "quotex_session", f"error: {exc}")
             logger.warning("collector: run failed: %s", exc)
             # Fix 84: a login refusal (403) also records the
-            # throttle (10 min) for the user-triggered jobs. The
-            # loop's own one-retry rule is unchanged.
+            # throttle (10 min) for the user-triggered jobs.
+            # Fix 87: the loop's one-retry rule still runs as a
+            # call — but the retry's connect() defers without an
+            # HTTP request while the throttle recorded here is
+            # still active, so the retry becomes a defer.
             if is_login_blocked(exc) or is_rate_limited(exc):
                 note_login_throttle(600)
             return False
@@ -1954,6 +1989,10 @@ async def collector_loop(db=None, session_factory=None, sleep=None, bot=None):
         except Exception as exc:
             logger.warning("collector: incremental run crashed: %s", exc)
             continue
+        # Fix 87: result "throttled" (login deferred while the
+        # throttle is active) gets NO retry this cycle — the retry
+        # would only defer again. The next 30-min cycle tries
+        # again once the throttle clears.
         if result == "rate_limited":
             logger.info("collector: incremental run hit 429, retrying in %d minutes",
                         config.COLLECTOR_429_RETRY_MINUTES)
