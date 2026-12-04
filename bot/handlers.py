@@ -826,9 +826,15 @@ async def _gap_fill_once(db, date_str, session_factory, assets=None,
                                          assets=assets, now=now)
     except quotex_client.QuotexRateLimited as exc:
         logger.warning("admin gap-fill: 429 — %s", exc)
+        # Fix 84: record the throttle so Catch-Up defers instead of
+        # firing its 3 logins into the block.
+        collector.note_login_throttle(config.COLLECTOR_429_RETRY_MINUTES * 60)
         return "rate_limited"
     except Exception as exc:
         logger.warning("admin gap-fill: run failed: %s", exc)
+        # Fix 84: a login refusal (403) also records the throttle.
+        if collector.is_login_blocked(exc) or collector.is_rate_limited(exc):
+            collector.note_login_throttle(600)
         return None
     finally:
         try:
@@ -878,6 +884,14 @@ async def _gap_fill_job(bot, chat_id, db=None, session_factory=None,
         text = (f"{pe('check')} Gap-fill for {date_str}: no gaps found — "
                 "all candles are already complete.")
         result = (0, 0, 0)
+    elif collector.login_throttle_active():
+        # Fix 84: do not fire a login into an active throttle — the
+        # stream or the collector already recorded one. The owner
+        # retries once it clears; the 30-min collector keeps the DB
+        # fed meanwhile. No login is started at all.
+        result = "throttled"
+        text = (f"{pe('warning')} Gap-fill skipped — Quotex login is "
+                "throttled right now, please try again later.")
     else:
         result = await _gap_fill_once(db, date_str, session_factory,
                                       assets=wanted, now=now)

@@ -18,6 +18,12 @@ T = TypeVar("T")
 
 DEFAULT_TIMEOUT: float = 10.0
 
+# Fix 83: cap on keyed win_result slots (see win_result()). The bot
+# never calls check_win(), so without a cap every closed deal adds
+# a slot that is never released. 200 slots is far above any
+# plausible number of concurrently-awaited deals.
+_WIN_RESULT_MAX: int = 200
+
 
 class WaitableSlot(Generic[T]):
     """Typed slot a consumer awaits and the producer fills via .set()."""
@@ -132,7 +138,27 @@ class SlotRegistry:
         if slot is None:
             slot = WaitableSlot()
             self._win_result[operation_id] = slot
+            # Fix 83: the bot never calls check_win(), so a slot
+            # created for a closed deal is never released — the
+            # dict grew by one entry per deal, forever. Cap it
+            # FIFO: the oldest slots are long-past deals no waiter
+            # is still holding (check_win waits at most 300 s and
+            # its slot is always among the newest).
+            while len(self._win_result) > _WIN_RESULT_MAX:
+                self._win_result.pop(next(iter(self._win_result)))
         return slot
+
+    def has_candle_v2(self, asset: str) -> bool:
+        """True when a get_candle_v2 waiter registered this asset.
+
+        Fix 83: _on_message only retains the history reply in
+        candle_v2_data / the slot when a waiter exists — the
+        bot's fetch path never reads them, so an unguarded set
+        pinned the full last reply per asset forever.
+        get_candle_v2 creates its slot before waiting, so a real
+        waiter is always seen here.
+        """
+        return asset in self._candle_v2
 
     def release_win_result(self, operation_id: str) -> None:
         self._win_result.pop(operation_id, None)

@@ -24,6 +24,22 @@ from pyquotex.qxtypes import ReconnectPolicy
 logger = logging.getLogger(__name__)
 
 
+def _upgrade_refused_backoff_base(error) -> float | None:
+    """Base seconds for the WS auto-reconnect backoff after `error`.
+
+    Returns 60.0 when the WebSocket upgrade was refused with a 429
+    or 403 ("Refused WebSocket upgrade: 429") — each retry extends
+    the throttle, so the upgrade must not be retried on the normal
+    1s -> 30s backoff (the 2026-12-04 throttle saw reconnect
+    attempts #1-#7 inside a minute). Returns None for any other
+    failure, so a plain disconnect keeps the policy's fast backoff.
+    """
+    msg = str(error or "")
+    if "429" in msg or "403" in msg:
+        return 60.0
+    return None
+
+
 class WebsocketClient:
     """Pure-async WebSocket client with optional auto-reconnect."""
 
@@ -82,6 +98,7 @@ class WebsocketClient:
             # noticing the shutdown.
             if self._closing:
                 return
+            throttle_base = None
             try:
                 await self._connect_once(url, extra_headers, ssl)
                 if self._closing:
@@ -90,6 +107,10 @@ class WebsocketClient:
             except Exception as e:
                 logger.error("WebSocket error: %s", e)
                 self.api._on_error(e)
+                # Fix 84: a refused upgrade (429/403) gets the long
+                # backoff (see _upgrade_refused_backoff_base) instead
+                # of the policy's 1s -> 30s.
+                throttle_base = _upgrade_refused_backoff_base(e)
 
             if not self.policy.enabled or self._closing:
                 return
@@ -100,13 +121,24 @@ class WebsocketClient:
                 )
                 return
 
-            logger.info("WebSocket reconnecting (attempt #%d)", attempt + 1)
-            await backoff_sleep(
-                attempt,
-                base=self.policy.base_delay,
-                cap=self.policy.max_delay,
-                jitter=self.policy.jitter,
-            )
+            if throttle_base is not None:
+                logger.info(
+                    "WebSocket reconnecting (attempt #%d) — upgrade "
+                    "refused, throttled backoff", attempt + 1)
+                await backoff_sleep(
+                    attempt,
+                    base=throttle_base,
+                    cap=300.0,
+                    jitter=self.policy.jitter,
+                )
+            else:
+                logger.info("WebSocket reconnecting (attempt #%d)", attempt + 1)
+                await backoff_sleep(
+                    attempt,
+                    base=self.policy.base_delay,
+                    cap=self.policy.max_delay,
+                    jitter=self.policy.jitter,
+                )
             attempt += 1
 
     async def _connect_once(

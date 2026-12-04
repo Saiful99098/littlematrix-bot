@@ -188,7 +188,9 @@ class Login(Browser):
             # The live site no longer exposes the WS session token in
             # ``window.settings`` — it now comes from the digest API
             # (see get_profile), which success_login calls right after.
-            update_session(self.api.username, self.api.session_data)
+            # (Fix 85: the persist moved to success_login(), after
+            # get_profile() sets the token — persisting here would
+            # write the session before the token exists.)
             return self.response, settings_data
         except Exception:
             return self.response, None
@@ -257,6 +259,15 @@ class Login(Browser):
             await self.get_settings()
             # The WS session token is served by the digest API.
             await self.get_profile()
+            # Fix 85: persist the SSID (and cookies/user_agent) to
+            # session.json now that get_profile() has set the token —
+            # the next connect() reuses it instead of doing a full
+            # HTTP login. Best-effort: a persist failure must never
+            # break the login.
+            try:
+                update_session(self.api.username, self.api.session_data)
+            except Exception:
+                pass
             return True, "Login successful."
 
         soup = self.get_soup()

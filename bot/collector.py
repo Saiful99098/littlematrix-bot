@@ -35,8 +35,10 @@ Runs:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
 
 from . import candles_db, config, learning, quotex_client
@@ -51,6 +53,84 @@ logger = logging.getLogger("littlematrix.collector")
 # whole collection run.
 _CONNECT_LOCK = asyncio.Lock()
 
+# Fix 84 (the owner, 2026-12-04): shared Quotex login-throttle
+# state. When any job's login is refused with a 403 or a 429, the
+# throttle is active — Quotex is blocking logins for a while, and
+# every further login attempt extends the block. The job that saw
+# the refusal records "do not log in until <monotonic>" here; the
+# user-triggered jobs (Catch-Up, Fill Gaps) check it before they
+# start a new login and defer instead of firing into the block.
+# The stream records its own (longer) cooldown and sleeps it; the
+# 30-minute collector does NOT check it — its login rate is already
+# low (one run per cycle + one retry) and its 429 rule must stay
+# exactly as-is — but its failures DO record the throttle so the
+# user-triggered jobs defer. Catch-Up's own connect loop does NOT
+# record it: one session's 403 must not stop the other two
+# (Fix 56 test f), and recording there would make the next
+# Catch-Up in the same process defer. In-process only
+# (module-level); the stream, collector and handlers share the
+# process, so this covers them. The separate Cron workers
+# (backfill/learning) are other processes and do not share it.
+_LOGIN_THROTTLE_UNTIL = 0.0
+
+
+def is_rate_limited(exc):
+    """True when `exc` is a Quotex 429 (rate limit).
+
+    QuotexRateLimited itself, or a plain RuntimeError whose message
+    carries 429 — the WS-upgrade refusal ("Refused WebSocket
+    upgrade: 429") arrives as the latter, not as QuotexRateLimited.
+    The keywords mirror SharedQuotexSession.connect's own 429
+    detection ("429" / "temporarily" / "blocked")."""
+    if isinstance(exc, quotex_client.QuotexRateLimited):
+        return True
+    msg = str(exc or "").lower()
+    return ("429" in msg or "temporarily" in msg or "blocked" in msg)
+
+
+def is_login_blocked(exc):
+    """True when `exc` is a Quotex login refusal with 403.
+
+    The login failure reads "Quotex login failed: Error on access
+    page: 403" — either the status or the access-page wording
+    identifies it."""
+    msg = str(exc or "")
+    return "403" in msg or "Error on access page" in msg
+
+
+def note_login_throttle(seconds, now=None):
+    """Record that Quotex refused a login/upgrade: no new login
+    for `seconds` from `now` (monotonic; defaults to now). A later
+    (longer) recording extends the deadline; a shorter one never
+    shortens it."""
+    global _LOGIN_THROTTLE_UNTIL
+    if now is None:
+        now = time.monotonic()
+    _LOGIN_THROTTLE_UNTIL = max(_LOGIN_THROTTLE_UNTIL,
+                                now + float(seconds))
+
+
+def login_throttle_active(now=None):
+    """True while the login throttle recorded by note_login_throttle
+    is still in force."""
+    if now is None:
+        now = time.monotonic()
+    return now < _LOGIN_THROTTLE_UNTIL
+
+
+def login_throttle_seconds_left(now=None):
+    """Seconds left on the login throttle (0 when none active)."""
+    if now is None:
+        now = time.monotonic()
+    return max(0.0, _LOGIN_THROTTLE_UNTIL - now)
+
+
+def clear_login_throttle():
+    """Clear the login throttle (tests only)."""
+    global _LOGIN_THROTTLE_UNTIL
+    _LOGIN_THROTTLE_UNTIL = 0.0
+
+
 def _safe_set_state(db, key, value):
     """Write one collector_state row; never raise.
 
@@ -64,6 +144,95 @@ def _safe_set_state(db, key, value):
         db.set_state(key, value)
     except Exception as exc:  # noqa: BLE001 - bookkeeping must not kill the loop
         logger.warning("collector: could not save state %s: %s", key, exc)
+
+
+# Fix 85 (the owner, 2026-12-04): the SSID checker + DB persist.
+# As long as the saved SSID is valid, EVERY job runs on it — the
+# live stream, the 30-min collector, Catch-Up, Fill Gaps and the
+# midnight backfill all open their WebSocket with the saved SSID
+# instead of doing a full HTTP login (the 403 lives on the login's
+# access-page GET, so a WS-only open cannot 403). The SSID is saved
+# in the DB (collector_state key "quotex_ssid") so it survives
+# deploys, with session.json as the fallback/secondary store.
+# The checker lives in SharedQuotexSession.connect() — the single
+# choke point every job goes through. It loads the SSID, tries a
+# WS-only open, and only if the WS rejects the SSID (authorization
+# failed) does it persist the wipe (DB + file) and do exactly ONE
+# full login for a fresh SSID. If that login fails with 403/429 it
+# records the Fix 84 throttle and propagates the failure — no retry
+# loop. If the throttle is already active when the re-login would
+# be needed, it defers instead (QuotexLoginThrottled).
+# NOTE (accepted trade-off — the owner asked for DB persist): the DB
+# is read by the candle viewer (read-only Postgres user), so this
+# state key is visible to it — comparable exposure to session.json
+# on disk.
+_SSID_STATE_KEY = "quotex_ssid"
+
+
+class _DbSsidStore:
+    """Persist the Quotex SSID: DB first, session.json second.
+
+    load(): DB state key (JSON) first — it survives deploys — then
+    the lib's session.json loader. Returns the session dict or None.
+    save(): writes both stores. clear(): clears both (dead SSID).
+    Every method is best-effort and never raises: a store failure
+    just means the next connect() does a full login (today's
+    behaviour), never a crash.
+    """
+
+    def __init__(self, db=None):
+        self._db = db
+
+    def _get_db(self):
+        return self._db if self._db is not None else candles_db.get_candle_db()
+
+    def load(self):
+        try:
+            raw = self._get_db().get_state(_SSID_STATE_KEY)
+            if raw:
+                data = json.loads(raw)
+                if isinstance(data, dict) and data.get("token"):
+                    return data
+        except Exception:
+            pass
+        try:
+            from pyquotex.config import load_session
+            data = load_session(config.QUOTEX_EMAIL)
+            if data and data.get("token"):
+                return dict(data)
+        except Exception:
+            pass
+        return None
+
+    def save(self, data):
+        payload = {
+            "token": data.get("token"),
+            "cookies": data.get("cookies"),
+            "user_agent": data.get("user_agent"),
+        }
+        try:
+            _safe_set_state(self._get_db(), _SSID_STATE_KEY, json.dumps(payload))
+        except Exception:
+            pass
+        try:
+            from pyquotex.config import update_session
+            update_session(config.QUOTEX_EMAIL, dict(payload))
+        except Exception:
+            pass
+
+    def clear(self):
+        try:
+            _safe_set_state(self._get_db(), _SSID_STATE_KEY, "")
+        except Exception:
+            pass
+        try:
+            from pyquotex.config import load_session, update_session
+            cur = load_session(config.QUOTEX_EMAIL) or {}
+            cur = dict(cur)
+            cur["token"] = None
+            update_session(config.QUOTEX_EMAIL, cur)
+        except Exception:
+            pass
 
 
 # Backfill window version, stored in collector_state. When the window
@@ -233,42 +402,173 @@ class SharedQuotexSession:
     Tests pass a FakeSession with the same methods (no real login).
     """
 
-    def __init__(self):
+    def __init__(self, ssid_store=None, client_factory=None):
         self.client = None
         self.connected = False
         self.last_login = None
         self.last_error = ""
+        # Fix 85: the SSID store (DB + file) and the Quotex client
+        # factory — injectable so tests can use fakes; the
+        # production defaults preserve today's behaviour.
+        self._ssid_store = ssid_store if ssid_store is not None else _DbSsidStore()
+        self._client_factory = client_factory
 
-    async def connect(self):
+    def _build_client(self):
+        """A fresh Quotex client (bot credentials + proxy + host)."""
         from pyquotex.stable_api import Quotex
 
+        factory = self._client_factory or Quotex
+        return factory(email=config.QUOTEX_EMAIL,
+                       password=config.QUOTEX_PASSWORD,
+                       proxies=config.quotex_proxies_dict(),
+                       host=config.QUOTEX_HOST)
+
+    async def _connect_client(self):
+        """One client.connect() under the login lock."""
+        async with _CONNECT_LOCK:
+            return await self.client.connect()
+
+    def auth_failed(self):
+        """True when the server rejected this session's SSID
+        (authorization/reject → auth_status FAILED). A refused WS
+        upgrade (429) or a network failure leaves auth_status at
+        NOT_AUTHENTICATED, so those are NOT a dead SSID — the token
+        must not be wiped for them. Sync, never raises."""
+        try:
+            from pyquotex.global_value import AuthStatus
+            api = getattr(self.client, "api", None)
+            state = getattr(api, "state", None)
+            return getattr(state, "auth_status", None) == AuthStatus.FAILED
+        except Exception:
+            return False
+
+    def _save_current_ssid(self):
+        """Persist the session's SSID (DB + file) after a successful
+        connect — best-effort, never raises."""
+        try:
+            data = getattr(self.client, "session_data", None)
+            if not data or not data.get("token"):
+                return
+            self._ssid_store.save(data)
+        except Exception:
+            pass
+
+    def _record_login_failure_throttle(self, message):
+        """Record the Fix 84 login throttle for a refused login or
+        WS upgrade (403/429) — best-effort, never raises. The
+        connect() message carries the login refusal ("Error on access
+        page: 403"); the api state's websocket_error_reason carries
+        the upgrade refusal ("Refused WebSocket upgrade: 429").
+        Recording never changes the caller's own retry rules (the
+        collector's 429 rule, the stream's cooldowns) — it only
+        makes Catch-Up/Fill Gaps defer."""
+        try:
+            reason = str(message or "")
+            try:
+                api = getattr(self.client, "api", None)
+                state = getattr(api, "state", None)
+                ws_reason = getattr(state, "websocket_error_reason", None)
+                if ws_reason:
+                    reason = f"{reason} {ws_reason}"
+            except Exception:
+                pass
+            if is_login_blocked(reason) or is_rate_limited(reason):
+                note_login_throttle(600)
+        except Exception:
+            pass
+
+    async def _close_client_quietly(self):
+        if self.client is not None:
+            try:
+                await self.client.close()
+            except Exception:
+                pass
+            self.client = None
+        self.connected = False
+
+    async def connect(self):
         # QUOTEX_PROXY (if set) routes the HTTP login through the proxy
         # — this is what avoids the 403 on Render's datacenter IP.
         # QUOTEX_HOST (if set) overrides the broker host. Neither value
         # is ever logged (the proxy URL may contain a password).
-        self.client = Quotex(email=config.QUOTEX_EMAIL,
-                             password=config.QUOTEX_PASSWORD,
-                             proxies=config.quotex_proxies_dict(),
-                             host=config.QUOTEX_HOST)
+        self.client = self._build_client()
         logger.info("collector: Quotex session connecting (proxy=%s, host=%s)",
                     "set" if config.QUOTEX_PROXY else "none",
                     config.QUOTEX_HOST or "market-qx.info (default)")
-        # One login at a time across the process (see _CONNECT_LOCK):
-        # the collector runs and the live stream's reconnects share it.
-        async with _CONNECT_LOCK:
-            check, message = await self.client.connect()
-        if not check:
-            msg = str(message or "")
-            self.last_error = msg
-            if "429" in msg or "temporarily" in msg.lower() or "blocked" in msg.lower():
-                raise quotex_client.QuotexRateLimited(
-                    "Quotex temporarily blocked us (429). Please wait 15-30 minutes, "
-                    "do not retry.")
-            raise RuntimeError(f"Quotex login failed: {message}")
-        self.connected = True
-        self.last_login = dhaka_now()
-        logger.info("collector: Quotex session connected (one login for this run)")
-        return True
+        # Fix 85: the CHECKER — load the saved SSID (DB first, file
+        # fallback) and inject it, so this connect() is a WS-only
+        # open, not a full HTTP login. The lib skips authenticate()
+        # when a token is present (AccountMixin.connect).
+        saved = None
+        try:
+            saved = self._ssid_store.load()
+        except Exception:
+            saved = None
+        used_saved_ssid = False
+        if saved and saved.get("token"):
+            try:
+                self.client.session_data["token"] = saved["token"]
+                if saved.get("cookies"):
+                    self.client.session_data["cookies"] = saved["cookies"]
+                if saved.get("user_agent"):
+                    self.client.session_data["user_agent"] = saved["user_agent"]
+                used_saved_ssid = True
+                logger.info("collector: reusing saved SSID (no HTTP login)")
+            except Exception:
+                used_saved_ssid = False
+        check, message = await self._connect_client()
+        if check:
+            self.connected = True
+            self.last_login = dhaka_now()
+            # Fix 85: save the (possibly fresh) SSID to the DB + file
+            # so the next job reuses it instead of logging in again.
+            self._save_current_ssid()
+            logger.info("collector: Quotex session connected (one login for this run)")
+            return True
+        # The connect failed.
+        if used_saved_ssid and self.auth_failed():
+            # Fix 85: a dead SSID — the WS rejected the authorization
+            # and the lib already wiped the token in memory. Persist
+            # the wipe (DB + file) so the dead SSID is never retried,
+            # then do exactly ONE full login for a fresh SSID. Any
+            # other failure (upgrade 429, network, timeout) leaves
+            # auth_status at NOT_AUTHENTICATED — the SSID is not
+            # proven dead, so it is NOT wiped.
+            self._ssid_store.clear()
+            logger.warning("collector: saved SSID rejected — wiped it, "
+                           "doing one full login for a fresh SSID")
+            if login_throttle_active():
+                # Fix 84: Quotex is refusing logins right now — do
+                # not fire a full login into the block. The caller
+                # defers (stream backoff / collector retry /
+                # Catch-Up + Fill Gaps defer); the next connect()
+                # finds no saved SSID and does the full login once
+                # the throttle clears.
+                await self._close_client_quietly()
+                raise quotex_client.QuotexLoginThrottled(
+                    "login throttled — retry later")
+            await self._close_client_quietly()
+            self.client = self._build_client()
+            check, message = await self._connect_client()
+            if check:
+                self.connected = True
+                self.last_login = dhaka_now()
+                self._save_current_ssid()
+                logger.info("collector: Quotex session connected (one login for this run)")
+                return True
+        # Failure (first attempt, or the one full login after a dead
+        # SSID): record the throttle for a 403/429 refusal, then
+        # today's failure mapping. No retry loop here — the caller
+        # (stream backoff / collector 429 rule / Catch-Up defer)
+        # decides the wait.
+        self._record_login_failure_throttle(message)
+        msg = str(message or "")
+        self.last_error = msg
+        if "429" in msg or "temporarily" in msg.lower() or "blocked" in msg.lower():
+            raise quotex_client.QuotexRateLimited(
+                "Quotex temporarily blocked us (429). Please wait 15-30 minutes, "
+                "do not retry.")
+        raise RuntimeError(f"Quotex login failed: {message}")
 
     async def get_open_assets(self):
         """Open assets from the shared session (no extra login)."""
@@ -401,9 +701,14 @@ class SharedQuotexSession:
         and clear the buffer instead of copying. Ticks arriving
         after the drain wait for the next poll. Returns
         {asset: [ticks]}; empty when nothing arrived.
-        The rebind (ticks[asset] = []) matters: the WS receiver
+        The rebind (ticks[asset] = ...) matters: the WS receiver
         appends to whatever list the dict currently holds, so the
         drained list is detached and the next append starts fresh.
+        Fix 83: the buffer is a deque(maxlen=300) in pyquotex
+        (REALTIME_PRICE_MAXLEN) — rebind a deque with the same
+        maxlen, so the cap survives the drain (a plain [] would
+        lose it); plain lists (test fakes, old sessions) rebind
+        to [] as before.
         Runs synchronously, so no tick can arrive mid-drain."""
         try:
             api = getattr(self.client, "api", None)
@@ -415,7 +720,10 @@ class SharedQuotexSession:
                 buf = ticks.get(asset)
                 if buf:
                     out[asset] = buf
-                    ticks[asset] = []
+                    if isinstance(buf, deque):
+                        ticks[asset] = deque(maxlen=buf.maxlen)
+                    else:
+                        ticks[asset] = []
             return out
         except Exception:
             return {}
@@ -624,6 +932,21 @@ def _store_rows(db, asset, raw, ts_min, ts_max=None):
     return len(rows), db.insert_candles(asset, rows, on_conflict="update")
 
 
+def _store_rows_from_rows(db, asset, rows, ts_min, ts_max=None):
+    """Insert pre-converted rows (from rows_from_raw) in [ts_min,
+    ts_max). Fix 83: fill_gaps converts each asset's raw list ONCE
+    and slices the same rows per gap, instead of re-converting the
+    whole raw list (new dicts + datetimes + sort) once per gap.
+    Returns (rows_in_window, new_in_db) — same as _store_rows."""
+    in_window = [r for r in rows
+                 if r["ts"] >= ts_min and (ts_max is None or r["ts"] < ts_max)]
+    if not in_window:
+        return 0, 0
+    # Batch truth: overwrite tick-built rows for the same minutes.
+    return len(in_window), db.insert_candles(asset, in_window,
+                                             on_conflict="update")
+
+
 def find_gaps(db, asset, date_str, now=None):
     """Missing 1-minute ranges for one asset on one Dhaka date.
 
@@ -716,33 +1039,46 @@ async def fill_gaps(db, session, date_str=None, assets=None, now=None,
                         ge.astimezone(DHAKA).strftime("%H:%M"))
     if dry_run:
         return len(wanted), total_gaps, 0
-    spans = {}
-    for asset, gaps in wanted:
-        first_start = min(gs for gs, _ in gaps)
-        spans[asset] = fetch_seconds_back(first_start, now)
-    raw_by_asset = await _fetch_assets_3_at_a_time(
-        session, [a for a, _ in wanted], spans)
+    # Fix 83: stream — fetch AND store each batch of 3 assets before
+    # fetching the next. The old code fetched ALL assets' raw candles
+    # first (raw_by_asset held ~87 assets x hours of candles, ~50-75 MB
+    # transient) and only then stored anything — a 429 midway stored
+    # nothing, and the peak ratcheted RSS up by ~70 MB (the 2026-12-04
+    # Fill Gaps step: 21.6% -> 35.3% of 512 MB). Now a 429 midway
+    # still keeps the batches already stored.
     assets_filled = 0
     gaps_filled = 0
     total = 0
-    for asset, gaps in wanted:
-        raw = raw_by_asset.get(asset)
-        if not raw:
-            continue
-        filled_here = 0
-        asset_total = 0
-        for gs, ge in gaps:
-            _, inserted = _store_rows(db, asset, raw, gs, ge)
-            total += inserted
-            asset_total += inserted
-            if inserted:
-                filled_here += 1
-        if filled_here:
-            assets_filled += 1
-            gaps_filled += filled_here
-            logger.info("collector: gap-fill %s %s — %d/%d gap(s) filled, "
-                        "%d candles", date_str, asset, filled_here,
-                        len(gaps), asset_total)
+    for i in range(0, len(wanted), 3):
+        batch = wanted[i:i + 3]
+        spans = {}
+        for asset, gaps in batch:
+            first_start = min(gs for gs, _ in gaps)
+            spans[asset] = fetch_seconds_back(first_start, now)
+        raw_by_asset = await _fetch_assets_3_at_a_time(
+            session, [a for a, _ in batch], spans)
+        for asset, gaps in batch:
+            raw = raw_by_asset.get(asset)
+            if not raw:
+                continue
+            # Convert once per asset, then slice the same rows per
+            # gap — the old code called _store_rows (full
+            # rows_from_raw conversion + sort) once per gap.
+            rows = rows_from_raw(raw)
+            filled_here = 0
+            asset_total = 0
+            for gs, ge in gaps:
+                _, inserted = _store_rows_from_rows(db, asset, rows, gs, ge)
+                total += inserted
+                asset_total += inserted
+                if inserted:
+                    filled_here += 1
+            if filled_here:
+                assets_filled += 1
+                gaps_filled += filled_here
+                logger.info("collector: gap-fill %s %s — %d/%d gap(s) filled, "
+                            "%d candles", date_str, asset, filled_here,
+                            len(gaps), asset_total)
     logger.info("collector: gap-fill %s finished — %d asset(s), %d gap(s), "
                 "%d new candles", date_str, assets_filled, gaps_filled, total)
     return assets_filled, gaps_filled, total
@@ -1339,6 +1675,24 @@ async def run_catch_up(db, session_factory=None, now=None, sleep=None,
                 "sessions_closed": 0, "mode": "normal",
                 "session_failures": {},
                 "reason": "no significant gaps"}
+    # Fix 84: do not fire 3 logins into an active throttle — the
+    # stream or the collector already recorded one, and every
+    # further login attempt extends the block. Defer instead; the
+    # owner retries once the throttle clears (the stream + the
+    # 30-min collector keep the DB fed meanwhile).
+    if login_throttle_active():
+        left = int(login_throttle_seconds_left())
+        logger.warning("collector: catch-up deferred — Quotex login "
+                       "throttled (%ds left), no sessions started", left)
+        return {"started": False, "needed": True,
+                "missing_minutes_before": missing_before,
+                "missing_minutes_after": missing_before,
+                "complete": False, "passes": 0, "candles_inserted": 0,
+                "sessions_created": 0, "sessions_connected": 0,
+                "sessions_closed": 0, "mode": "normal",
+                "session_failures": {},
+                "reason": ("login throttled — retry later "
+                           f"({left}s left)")}
     _CATCH_UP_RUNNING = True
     sessions = {}
     failures = {}
@@ -1561,10 +1915,21 @@ async def collector_loop(db=None, session_factory=None, sleep=None, bot=None):
         except quotex_client.QuotexRateLimited as exc:
             _safe_set_state(db, "quotex_session", f"rate limited (429): {exc}")
             logger.warning("collector: 429 — %s", exc)
+            # Fix 84: record the throttle so the user-triggered
+            # jobs (Catch-Up, Fill Gaps) defer instead of firing
+            # their own logins into the block. The loop's own 429
+            # rule (rest 10 min, retry once) is unchanged — _one_run
+            # does not check the throttle, so the retry still runs.
+            note_login_throttle(retry_wait)
             return "rate_limited"
         except Exception as exc:
             _safe_set_state(db, "quotex_session", f"error: {exc}")
             logger.warning("collector: run failed: %s", exc)
+            # Fix 84: a login refusal (403) also records the
+            # throttle (10 min) for the user-triggered jobs. The
+            # loop's own one-retry rule is unchanged.
+            if is_login_blocked(exc) or is_rate_limited(exc):
+                note_login_throttle(600)
             return False
         finally:
             try:

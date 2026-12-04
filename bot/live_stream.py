@@ -50,6 +50,10 @@ from .collector import (
     day_window_utc,
     dhaka_now,
     fetch_seconds_back,
+    is_login_blocked,
+    is_rate_limited,
+    login_throttle_seconds_left,
+    note_login_throttle,
     is_otc_asset,
     is_weekend_dhaka,
     recent_otc_assets_missing,
@@ -76,6 +80,11 @@ _TAIL_FILL_SKIP_SECONDS = 120
 # Payout refresh interval (the owner, 2026-11-28): the live stream
 # refreshes the payout snapshot this often, reusing its own session.
 _PAYOUT_REFRESH_SECONDS = 120
+# Fix 83: minimum seconds between live-ticks publishes (see
+# _publish_live_ticks). The viewer refreshes every 10 s, so 5 s
+# stays 2x fresher than it needs — the old code published on EVERY
+# 1 s poll (a json.dumps + DB set_state 3,600 times an hour).
+_LIVE_PUBLISH_MIN_SECONDS = 5
 # Live ticks for the candle viewer (the owner, 2026-11-28): the DB
 # stores only CLOSED candles, so the viewer cannot draw the forming
 # (live) candle from the DB alone. The poll loop publishes the
@@ -103,6 +112,25 @@ _FLOW_RESUMED_KEEP = 10
 # waits 10s (was 30s) so a disconnect gap heals faster; a flapping
 # connection still doubles up to the 300s cap.
 _RECONNECT_BACKOFF_SECONDS = 10
+# Fix 84 (the owner, 2026-12-04): login-blocked (403) cooldown.
+# A 403 is not a transient disconnect — Quotex is refusing logins,
+# and every retry extends the block (the stream retried every
+# ~40-80s through the 2026-12-04 throttle). The first 403 cools
+# down 10 minutes, like the 429 rest; each consecutive 403 doubles
+# it, up to 30 minutes. A long clean run resets the streak. The
+# cooldown is recorded in the shared throttle state too, so
+# Catch-Up and Fill Gaps defer instead of firing their own logins
+# into the block. The 30-min collector + tail-fill keep the DB fed
+# meanwhile, so a longer stream pause loses no data.
+_LOGIN_BLOCKED_FIRST_COOLDOWN_SECONDS = 600
+_LOGIN_BLOCKED_MAX_COOLDOWN_SECONDS = 1800
+# Fix 84: never-ticked confirmation window. A fresh run's
+# subscriptions can take minutes to deliver a first tick, so an
+# asset that never ticked is only a SUSPECT until it stays silent
+# this long past first suspicion — then the stream reconnects for
+# it. (The 11:05 drop on 2026-12-04 reconnected a 3.5-minute-old
+# run for 21 assets that had simply not ticked yet.)
+_NEVER_TICKED_CONFIRM_SECONDS = 60
 # Tail-fill retry (the owner, 2026-11-28): when a reconnect's
 # tail-fill stores nothing for stale assets (the AUDCAD_otc
 # 00:18-00:20 gap on 2026-11-28 waited for the next 30-min collector
@@ -360,14 +388,19 @@ async def _tail_fill(db, session, assets, now=None, sleep=None):
 async def _tail_fill_attempt(db, session, todo, spans):
     """One tail-fill fetch+store pass over `todo`. Returns the number
     of candles stored (0 when the fetch returned nothing)."""
-    results = await _fetch_assets_3_at_a_time(session, todo, spans)
+    # Fix 83: stream — fetch AND store each batch of 3 assets before
+    # fetching the next, instead of holding every stale asset's raw
+    # candles at once (same accumulation as the old fill_gaps).
     total = 0
-    for asset, raw in results.items():
-        if not raw:
-            continue
-        # Batch truth: overwrite tick-built rows for the same minutes.
-        total += db.insert_candles(asset, rows_from_raw(raw),
-                                   on_conflict="update")
+    for i in range(0, len(todo), 3):
+        batch = todo[i:i + 3]
+        results = await _fetch_assets_3_at_a_time(session, batch, spans)
+        for asset, raw in results.items():
+            if not raw:
+                continue
+            # Batch truth: overwrite tick-built rows for the same minutes.
+            total += db.insert_candles(asset, rows_from_raw(raw),
+                                       on_conflict="update")
     return total
 
 
@@ -456,7 +489,8 @@ def _store_tick_candles(db, ticks, period, buckets, built_until, now_s):
     return inserted, n_assets, newest_ts
 
 
-def _publish_live_ticks(db, ticks, tick_buckets, now_s, period):
+def _publish_live_ticks(db, ticks, tick_buckets, now_s, period,
+                        last_payload=None):
     """Publish the forming (live) candle per asset for the viewer.
 
     `tick_buckets` is the loop's own bucket dict — _store_tick_candles
@@ -467,6 +501,14 @@ def _publish_live_ticks(db, ticks, tick_buckets, now_s, period):
     stale entries are cleared instead of lingering. The write goes
     through _safe_set_state and the whole helper never raises — a
     failed publish must never break the poll loop.
+
+    Fix 83: returns the payload string written (or `last_payload`
+    when the payload is unchanged, so the caller can skip the
+    write). The poll loop calls this at most once every
+    _LIVE_PUBLISH_MIN_SECONDS — the old code did a json.dumps +
+    DB set_state on EVERY 1 s poll (3,600 writes/h) although the
+    viewer only refreshes every 10 s. On any error it returns
+    `last_payload` unchanged.
     """
     try:
         cur_min = now_s - (now_s % period)
@@ -502,9 +544,14 @@ def _publish_live_ticks(db, ticks, tick_buckets, now_s, period):
                 }
             except (KeyError, TypeError, ValueError):
                 continue
-        _safe_set_state(db, _LIVE_TICKS_STATE_KEY, json.dumps(out))
+        payload = json.dumps(out)
+        if payload == last_payload:
+            return last_payload
+        _safe_set_state(db, _LIVE_TICKS_STATE_KEY, payload)
+        return payload
     except Exception as exc:  # noqa: BLE001 - publish must not kill the loop
         logger.warning("live stream: could not publish live ticks: %s", exc)
+        return last_payload
 
 
 async def _poll_loop(db, session, sleep, assets=(), never_cool=None):
@@ -515,6 +562,11 @@ async def _poll_loop(db, session, sleep, assets=(), never_cool=None):
     at all in this run — the caller reconnects. Raises nothing
     except the injected sleep's stop signal (tests) and
     QuotexRateLimited.
+
+    Fix 85: it also returns at once when the server rejected this
+    session's SSID (auth_status FAILED) — before the stale window
+    fires — so the caller reconnects and the checker can wipe the
+    dead SSID and do one full login.
 
     Diagnostic (the owner, 2026-11-26): the stream can sit
     "connected" while delivering nothing — Bot Status then shows
@@ -535,6 +587,10 @@ async def _poll_loop(db, session, sleep, assets=(), never_cool=None):
     stale_after = config.LIVE_STREAM_STALE_MINUTES * 60
     n_assets = len(assets)
     never_cool = never_cool if never_cool is not None else {}
+    # Fix 84: never-ticked suspects — {asset: monotonic time first
+    # suspected}. An asset is only a reconnect reason once it stays
+    # silent past the confirmation window (see below).
+    never_suspects = {}
     diag_polls = max(1, int(60 // poll))  # ~60s between diagnostic lines
     last_ts = {}     # asset -> datetime (UTC) of last stored stream candle
     last_close = {}  # asset -> close of that candle
@@ -610,11 +666,32 @@ async def _poll_loop(db, session, sleep, assets=(), never_cool=None):
     # reuses its own already-connected session (no extra Quotex
     # login) to refresh the payout snapshot every 2 minutes.
     last_payout_at = 0.0  # 0 -> refresh on the first poll
+    # Fix 83: live-ticks publish throttle (see _publish_live_ticks):
+    # publish at most once every _LIVE_PUBLISH_MIN_SECONDS and
+    # only when the payload changed.
+    last_live_publish_at = 0.0
+    last_live_payload = None
     while True:
         await sleep(poll)
         if not await session.is_connected():
             logger.warning("live stream: connection lost")
             return
+        # Fix 85: if the server rejected this session's SSID
+        # (authorization/reject → auth_status FAILED), reconnect at
+        # once — do not wait for the 3-min stale window to fire.
+        # is_connected() alone cannot see this: it only checks the
+        # socket status, not the auth status. The reconnect goes
+        # through SharedQuotexSession.connect(), which persists the
+        # wipe of the dead SSID before doing one full login.
+        auth_failed = getattr(session, "auth_failed", None)
+        if callable(auth_failed):
+            try:
+                if auth_failed():
+                    logger.warning("live stream: session authorization "
+                                   "rejected (SSID expired?) — reconnecting")
+                    return
+            except Exception:
+                pass
         try:
             generated = session.generated_candles() or {}
         except Exception:
@@ -732,7 +809,14 @@ async def _poll_loop(db, session, sleep, assets=(), never_cool=None):
         # were filtered and the closed minutes stored — so the
         # published high/low are the true intra-minute extremes and
         # a bad tick never reaches the viewer. Never raises.
-        _publish_live_ticks(db, ticks, tick_buckets, now_s, period)
+        # Fix 83: publish the forming candles at most once every
+        # _LIVE_PUBLISH_MIN_SECONDS (the viewer refreshes every
+        # 10 s) and only when the payload changed — the old code
+        # did a json.dumps + DB set_state on EVERY 1 s poll.
+        if time.monotonic() - last_live_publish_at >= _LIVE_PUBLISH_MIN_SECONDS:
+            last_live_publish_at = time.monotonic()
+            last_live_payload = _publish_live_ticks(
+                db, ticks, tick_buckets, now_s, period, last_live_payload)
         if inserted or tick_inserted:
             last_any = time.monotonic()
             quiet_polls = 0
@@ -852,27 +936,55 @@ async def _poll_loop(db, session, sleep, assets=(), never_cool=None):
         # reconnect flapping when the subscription stays broken.
         if expected and fresh and time.monotonic() - loop_started > stale_after:
             now_mono = time.monotonic()
+            # Fix 84: a suspect that has ticked since is no suspect.
+            for a in list(never_suspects):
+                if a in last_tick:
+                    del never_suspects[a]
             never = [a for a in expected
                      if a not in last_tick
                      and not (weekend and not is_otc_asset(a))
                      and now_mono - never_cool.get(a, 0)
                      > _NEVER_TICKED_COOLDOWN_SECONDS]
             if never:
-                for a in never:
-                    never_cool[a] = now_mono
-                shown = ", ".join(sorted(never)[:10])
-                extra = (f" +{len(never) - 10} more"
-                         if len(never) > 10 else "")
-                logger.warning(
-                    "live stream: %d subscribed asset(s) never ticked "
-                    "in this run while others tick (%s%s) — reconnecting",
-                    len(never), shown, extra)
-                # Disconnect detector: record the stopped assets.
-                now_hhmm = _dhaka_hhmm()
-                for a in never:
-                    stopped.setdefault(a, now_hhmm)
-                _save_flow_state(db, stopped, resumed)
-                return
+                # Fix 84: confirm before reconnecting — a fresh run's
+                # subscriptions can take minutes to deliver a first
+                # tick, so a never-ticked asset is only a suspect
+                # until it stays silent past the confirmation window.
+                # (The 11:05 drop on 2026-12-04 reconnected a
+                # 3.5-minute-old run for 21 assets that had simply
+                # not ticked yet.)
+                confirmed = [a for a in never
+                             if now_mono - never_suspects.get(a, now_mono)
+                             >= _NEVER_TICKED_CONFIRM_SECONDS]
+                if not confirmed:
+                    for a in never:
+                        never_suspects.setdefault(a, now_mono)
+                    shown = ", ".join(sorted(never)[:10])
+                    extra = (f" +{len(never) - 10} more"
+                             if len(never) > 10 else "")
+                    logger.warning(
+                        "live stream: %d subscribed asset(s) never ticked "
+                        "in this run while others tick (%s%s) — watching "
+                        "for %ds before reconnecting",
+                        len(never), shown, extra,
+                        _NEVER_TICKED_CONFIRM_SECONDS)
+                else:
+                    for a in confirmed:
+                        never_cool[a] = now_mono
+                        never_suspects.pop(a, None)
+                    shown = ", ".join(sorted(confirmed)[:10])
+                    extra = (f" +{len(confirmed) - 10} more"
+                             if len(confirmed) > 10 else "")
+                    logger.warning(
+                        "live stream: %d subscribed asset(s) never ticked "
+                        "in this run while others tick (%s%s) — reconnecting",
+                        len(confirmed), shown, extra)
+                    # Disconnect detector: record the stopped assets.
+                    now_hhmm = _dhaka_hhmm()
+                    for a in confirmed:
+                        stopped.setdefault(a, now_hhmm)
+                    _save_flow_state(db, stopped, resumed)
+                    return
 
 
 async def live_stream_loop(db=None, session_factory=None, sleep=None):
@@ -885,6 +997,9 @@ async def live_stream_loop(db=None, session_factory=None, sleep=None):
     session_factory = session_factory or SharedQuotexSession
     sleep = sleep or asyncio.sleep
     backoff = _RECONNECT_BACKOFF_SECONDS
+    # Consecutive login-blocked (403) failures — the 403 cooldown
+    # doubles with this streak (Fix 84); a long clean run resets it.
+    blocked_streak = 0
     # Per-asset cooldown for the never-ticked reconnect trigger —
     # shared across reconnects so one broken subscription cannot
     # flap the stream every few minutes (the stale window is 3 min
@@ -919,18 +1034,71 @@ async def live_stream_loop(db=None, session_factory=None, sleep=None):
             _safe_set_state(db, "live_stream_status", "connected")
             run_started = time.monotonic()
             await _poll_loop(db, session, sleep, assets, never_cool)
-            # A long clean run resets the backoff; a flapping
-            # connection keeps doubling it (up to 5 minutes).
+            # A long clean run resets the backoff (and the 403
+            # streak); a flapping connection keeps doubling it
+            # (up to 5 minutes).
             if time.monotonic() - run_started > 300:
                 backoff = _RECONNECT_BACKOFF_SECONDS
+                blocked_streak = 0
             logger.warning("live stream: disconnected, reconnecting")
         except quotex_client.QuotexRateLimited:
             logger.warning("live stream: 429 — resting 10 minutes")
+            note_login_throttle(600)
             await sleep(600)
             backoff = _RECONNECT_BACKOFF_SECONDS
+            blocked_streak = 0
+            continue
+        except quotex_client.QuotexLoginThrottled:
+            # Fix 85: the saved SSID is dead and Quotex is refusing
+            # logins right now — do not spin on the short backoff
+            # (connect() would only defer again). Sleep out the
+            # remaining throttle (at most 10 minutes), then retry;
+            # the next connect() finds no saved SSID and does one
+            # full login once the throttle clears.
+            wait = int(login_throttle_seconds_left())
+            wait = max(60, min(wait, 600)) if wait > 0 else 600
+            logger.warning("live stream: login throttled — resting "
+                           "%d seconds", wait)
+            await sleep(wait)
+            backoff = _RECONNECT_BACKOFF_SECONDS
+            blocked_streak = 0
             continue
         except Exception as exc:
+            if is_rate_limited(exc):
+                # A WS-upgrade 429 arrives as a plain RuntimeError
+                # ("Refused WebSocket upgrade: 429"), not as
+                # QuotexRateLimited — rest the same 10 minutes
+                # instead of retrying on the short backoff.
+                logger.warning("live stream: 429 (%s) — resting "
+                               "10 minutes", exc)
+                note_login_throttle(600)
+                await sleep(600)
+                backoff = _RECONNECT_BACKOFF_SECONDS
+                blocked_streak = 0
+                continue
+            if is_login_blocked(exc):
+                # Fix 84: a 403 is Quotex refusing logins — retrying
+                # every ~1 minute only extends the block (the
+                # 2026-12-04 throttle). Cool down 10 minutes on the
+                # first 403, doubling to 30 minutes on consecutive
+                # ones; the 30-min collector + tail-fill keep the DB
+                # fed meanwhile. Also recorded in the shared throttle
+                # state so Catch-Up and Fill Gaps defer.
+                blocked_streak += 1
+                cooldown = min(
+                    _LOGIN_BLOCKED_FIRST_COOLDOWN_SECONDS
+                    * (2 ** (blocked_streak - 1)),
+                    _LOGIN_BLOCKED_MAX_COOLDOWN_SECONDS)
+                note_login_throttle(cooldown)
+                logger.warning(
+                    "live stream: login blocked (403) — cooling down "
+                    "%d minutes (streak %d) so the throttle can clear",
+                    cooldown // 60, blocked_streak)
+                await sleep(cooldown)
+                backoff = _RECONNECT_BACKOFF_SECONDS
+                continue
             logger.warning("live stream: %s", exc)
+            blocked_streak = 0
         finally:
             _safe_set_state(db, "live_stream_status", "reconnecting")
             # Stop the background tail-fill before closing the session

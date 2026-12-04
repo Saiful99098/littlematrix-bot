@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from typing import Any, Awaitable, Callable
 
 from .global_value import AuthStatus, ConnectionState, WebsocketStatus
@@ -24,6 +24,16 @@ from .ws.objects.profile import Profile
 from .ws.objects.timesync import TimeSync
 
 logger = logging.getLogger(__name__)
+
+# Fix 83: cap on the per-asset live-price buffer. The bot's poll loop
+# drains it every second, so in normal operation it holds ~1 s of
+# ticks; the cap only binds when the loop stalls (e.g. a big fill) —
+# 300 ticks is ~5 min at 1 tick/s. A deque enforces the cap on
+# append (no O(n) pop(0) memmove) and bounds the buffer to
+# ~92 x 300 ticks (~8 MB) instead of the old 1000/asset list
+# (~27 MB). bot/collector.py drain_generated_ticks() rebinds a
+# deque with the same maxlen — keep the two in sync.
+REALTIME_PRICE_MAXLEN = 300
 
 
 class QuotexAPI:
@@ -108,7 +118,8 @@ class QuotexAPI:
         self.get_candle_data: dict[str, Any] = {}
         self.historical_candles: dict[str, Any] = {}
         self.candle_v2_data: dict[str, Any] = {}
-        self.realtime_price: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        self.realtime_price: dict[str, deque[dict[str, Any]]] = defaultdict(
+            lambda: deque(maxlen=REALTIME_PRICE_MAXLEN))
         self.realtime_price_data: list[Any] = []
         self.realtime_candles: dict[str, Any] = {}
         self.realtime_sentiment: dict[str, Any] = {}
@@ -366,9 +377,20 @@ class QuotexAPI:
                 ):
                     if isinstance(data, dict) and data.get("asset"):
                         asset = data["asset"]
-                        self.candle_v2_data[asset] = data
-                        if data is not None:
-                            self.slots.candle_v2(asset).set(data)
+                        # Fix 83: only retain the reply when a
+                        # get_candle_v2 waiter registered this asset
+                        # (the slot exists). The bot's fetch path
+                        # (get_historical_candles) never reads
+                        # candle_v2_data or the slot — it waits on
+                        # the index-scoped event — so an unguarded
+                        # set pinned the full last reply per asset
+                        # forever. get_candle_v2 creates its slot
+                        # before waiting, so a real waiter still
+                        # gets its data.
+                        if self.slots.has_candle_v2(asset):
+                            self.candle_v2_data[asset] = data
+                            if data is not None:
+                                self.slots.candle_v2(asset).set(data)
                         # The tick-stream reply ("history" key) arrives
                         # before the real candle payload ("data" key) for
                         # the same request. Only the real payload may fire
@@ -519,12 +541,10 @@ class QuotexAPI:
                     asset, ts, price = (message[0][0], message[0][1], message[0][2])
                     self.timesync.server_timestamp = ts  # Sync server clock
 
-                    # Limit realtime_price history to 1000 entries
-                    # to prevent memory bloat
+                    # Fix 83: the buffer is a deque(maxlen=300) —
+                    # the cap is enforced on append, no pop(0).
                     price_list = self.realtime_price[asset]
                     price_list.append({"time": ts, "price": price})
-                    if len(price_list) > 1000:
-                        price_list.pop(0)
 
                     self.realtime_candles[asset] = message[0]
 

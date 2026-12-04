@@ -49,6 +49,12 @@ class QuotexRateLimited(Exception):
     """Quotex temporarily blocked us (HTTP 429). Wait, do not retry."""
 
 
+class QuotexLoginThrottled(Exception):
+    """Quotex login deferred: the shared login throttle is active
+    (Fix 84). A full login right now would only extend the block.
+    Wait, do not retry."""
+
+
 class QuotexNotConfigured(Exception):
     pass
 
