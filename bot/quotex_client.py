@@ -57,6 +57,17 @@ _cache = {"payout": (0.0, None), "market": (0.0, None)}
 _CACHE_TTL = 60  # seconds
 # In-memory cache: (asset, date_str) -> list of raw candle dicts
 _mem_cache = {}
+# Fix 82: bound the cache (was unbounded — one entry per (asset,
+# date) fetched, never evicted). Dead in production (live mode is
+# off), but cap it anyway so a mode flip cannot grow memory.
+_MEM_CACHE_MAX = 64
+
+
+def _mem_cache_put(key, value):
+    """Store in _mem_cache, evicting the oldest entry when full."""
+    if key not in _mem_cache and len(_mem_cache) >= _MEM_CACHE_MAX:
+        _mem_cache.pop(next(iter(_mem_cache)), None)
+    _mem_cache[key] = value
 
 
 def _live_available():
@@ -270,7 +281,7 @@ async def fetch_yesterday_candles(asset, date_str):
 
     cached = _load_cache(asset, date_str)
     if cached:
-        _mem_cache[key] = cached
+        _mem_cache_put(key, cached)
         return cached
 
     if not _live_available():
@@ -315,12 +326,12 @@ async def fetch_yesterday_candles(asset, date_str):
         last_date = raw[-1]["datetime"][:10]
     except Exception:
         last_date = date_str
-    _mem_cache[key] = raw
+    _mem_cache_put(key, raw)
     if all(c.get("datetime", "").startswith(date_str) for c in raw):
-        _mem_cache[(asset, last_date)] = raw
+        _mem_cache_put((asset, last_date), raw)
         _save_cache(asset, date_str, raw)
     else:
-        _mem_cache[(asset, last_date)] = raw
+        _mem_cache_put((asset, last_date), raw)
         _save_cache(asset, last_date, raw)
     return raw
 

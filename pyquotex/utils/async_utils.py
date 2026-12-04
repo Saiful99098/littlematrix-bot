@@ -142,6 +142,37 @@ class EventRegistry:
             if key in self._events:
                 self._events[key].reset()
 
+    async def remove_event(self, key: str):
+        """Delete the event (and its retained payload) by key.
+
+        Fix 82: batch events are keyed by a unique per-request index
+        (candles_ready_{asset}_{index}), so without a deletion path
+        the registry grows by one entry — holding the full WS reply
+        — per history batch, forever. Callers remove a one-shot key
+        once its waiter consumed the data (or gave up). Fixed-name
+        keys (status_changed, instruments_ready, ...) are broadcast
+        state and are intentionally NOT removed here.
+        """
+        async with self._lock:
+            self._events.pop(key, None)
+
+    async def set_event_if_present(self, key: str, data: Optional[Any] = None) -> bool:
+        """Set event data only if the key already exists.
+
+        Fix 82: a late WS reply (after its waiter timed out and
+        removed the one-shot key) must not resurrect the key and
+        retain the payload forever. Returns True when the data was
+        delivered to a registered event, False when dropped. The
+        check and the set happen under one lock hold, so a
+        concurrent remove cannot slip in between.
+        """
+        async with self._lock:
+            event = self._events.get(key)
+            if event is None:
+                return False
+            event.set(data)
+            return True
+
 
 class FastJSONParser:
     """Fast JSON parsing with graceful fallback."""

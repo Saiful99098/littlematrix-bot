@@ -76,6 +76,12 @@ class WebsocketClient:
         """Connect to the WebSocket and stay connected."""
         attempt = 0
         while True:
+            # Fix 82: close() may land while this task sleeps in
+            # backoff — without this check the loop would run one
+            # more _connect_once (resurrecting the browser) before
+            # noticing the shutdown.
+            if self._closing:
+                return
             try:
                 await self._connect_once(url, extra_headers, ssl)
                 if self._closing:
@@ -141,6 +147,15 @@ class WebsocketClient:
                 await self.api._on_message(msg)
         except Exception as e:
             self._handle_close_exception(e)
+        else:
+            # Fix 82: a clean close (server closed the socket) exits
+            # via `break`, skipping the exception path — the only
+            # path that ran _on_close. Run it here too, otherwise
+            # the heartbeat task is orphaned and the status stays
+            # CONNECTED until the next reconnect. (When close() is
+            # in progress, api.close() runs _on_close itself.)
+            if not self._closing:
+                self.api._on_close(1006, "WebSocket closed cleanly")
         finally:
             self._stop_watchdog()
             if self._ws and not getattr(self._ws, "closed", False):

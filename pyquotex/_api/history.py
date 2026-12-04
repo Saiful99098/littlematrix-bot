@@ -209,6 +209,15 @@ class HistoryMixin:
         except TimeoutError:
             logger.warning("Batch fetch timeout at %d (index %d) for %s", fetch_time, index, asset)
             return None
+        finally:
+            # Fix 82: the index is unique per batch — drop the key
+            # once this batch is consumed (or timed out) so the
+            # registry stays bounded. The generic per-asset key is
+            # shared and bounded, so it is left alone.
+            try:
+                await self.api.event_registry.remove_event(event_name)
+            except Exception:
+                pass
 
     def _parse_historical_candles(
             self, raw_data: dict[str, Any], period: int | None = None

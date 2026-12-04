@@ -258,6 +258,12 @@ class QuotexAPI:
                     break
                 await asyncio.sleep(5)
 
+        # Fix 82: a clean socket close never ran _on_close, so the
+        # old heartbeat kept running; a reconnect then orphaned it
+        # (one leaked task per reconnect). Cancel it first.
+        old_heartbeat = self.heartbeat_task
+        if old_heartbeat is not None and not old_heartbeat.done():
+            old_heartbeat.cancel()
         self.heartbeat_task = asyncio.create_task(heartbeat())
 
         await self.websocket.send('42["indicator/list"]')
@@ -371,7 +377,11 @@ class QuotexAPI:
                         if data.get("data") is not None or data.get("candles") is not None:
                             await self.event_registry.set_event(f"candles_ready_{asset}", data)
                         if data.get("index") is not None:
-                            await self.event_registry.set_event(
+                            # Fix 82: only deliver to a registered
+                            # waiter — a late reply for a timed-out
+                            # batch must not resurrect the removed
+                            # one-shot key and retain the payload.
+                            await self.event_registry.set_event_if_present(
                                 f"candles_ready_{asset}_{data['index']}", data
                             )
                     elif isinstance(data, list):
@@ -500,7 +510,9 @@ class QuotexAPI:
                         self.slots.win_result(str(order_id)).set({"win": win, "profit": profit})
 
                 await self.event_registry.set_event("buy_confirmed", data)
-                await self.event_registry.set_event(f"order_closed_{order_id}", data)
+                # Fix 82: same one-shot rule as candles_ready — only
+                # deliver when a waiter registered this order id.
+                await self.event_registry.set_event_if_present(f"order_closed_{order_id}", data)
 
             elif isinstance(message, list) and len(message) > 0 and isinstance(message[0], list):
                 if len(message[0]) == 4:  # Price
@@ -860,6 +872,24 @@ class QuotexAPI:
             await self.websocket_client.close()
             # Explicitly trigger cleanup to ensure heartbeat is cancelled
             self._on_close(1000, "Graceful closure")
+        # Fix 82: the run_forever task would otherwise linger in its
+        # backoff sleep and run one more connect cycle (resurrecting
+        # the browser) after close() returns. Cancel and await it —
+        # unless close() is called from that task itself.
+        task = self._websocket_task
+        if task is not None and not task.done():
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if task is not current:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
         if self.browser:
             await self.browser.close()
         return True

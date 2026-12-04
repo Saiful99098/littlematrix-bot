@@ -665,7 +665,14 @@ async def _poll_loop(db, session, sleep, assets=(), never_cool=None):
         tick_age = None
         now_s = int(time.time())
         try:
-            ticks = session.generated_ticks() or {}
+            # Fix 82: drain the tick buffer instead of copying it
+            # every poll. Fall back to the copy for sessions that do
+            # not implement drain (older test fakes).
+            drain = getattr(session, "drain_generated_ticks", None)
+            if drain is not None:
+                ticks = drain() or {}
+            else:
+                ticks = session.generated_ticks() or {}
         except Exception:
             ticks = {}
         # Tick filter (the owner, 2026-11-28): drop abnormal-price

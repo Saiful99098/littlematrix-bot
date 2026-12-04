@@ -390,6 +390,36 @@ class SharedQuotexSession:
         except Exception:
             return {}
 
+    def drain_generated_ticks(self):
+        """Take the live price ticks out of the buffer and return them.
+
+        Fix 82: generated_ticks() copies the whole buffer every poll
+        (~93 assets x up to 1000 ticks each). The live-stream poll
+        is the only consumer, and it never re-reads a tick — the
+        candle builder dedups via built_until (and the forming
+        minute lives in its own buckets) — so hand the lists over
+        and clear the buffer instead of copying. Ticks arriving
+        after the drain wait for the next poll. Returns
+        {asset: [ticks]}; empty when nothing arrived.
+        The rebind (ticks[asset] = []) matters: the WS receiver
+        appends to whatever list the dict currently holds, so the
+        drained list is detached and the next append starts fresh.
+        Runs synchronously, so no tick can arrive mid-drain."""
+        try:
+            api = getattr(self.client, "api", None)
+            ticks = getattr(api, "realtime_price", None) if api else None
+            if not ticks:
+                return {}
+            out = {}
+            for asset in list(ticks.keys()):
+                buf = ticks.get(asset)
+                if buf:
+                    out[asset] = buf
+                    ticks[asset] = []
+            return out
+        except Exception:
+            return {}
+
     def generated_candles(self):
         """Latest closed-candle event per asset: {asset: {period: event}}.
 
