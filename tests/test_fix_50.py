@@ -5,9 +5,13 @@ Timeframe / Martingale (the owner, 2026-11-30).
 Run: python tests/test_fix_50.py
 
 a) format_signal_caption() returns the header, ONE blank line
-   (Fix 51), then Pair / Direction / Time / Timeframe /
-   Martingale: MTG1 when mtg1, "—" otherwise — seven lines
-   when split on "\n", in order, real values substituted.
+   between EVERY line (Fix 89, 2026-12-05 — supersedes the
+   Fix 50/51 7-line layout), then Pair / Direction / Time /
+   Timeframe / Martingale: MTG1 when mtg1, "—" otherwise — plus
+   a Confidence line when confidence is passed and a final
+   @LittleMatrix line: thirteen lines without confidence,
+   fifteen with, when split on "\n", in order, real values
+   substituted.
 b) The header line is bold (<b>...</b>) and holds the premium
    diamond emoji tag on both sides — no literal ◆ character.
 c) The Time line ends with "(UTC+6 Dhaka)" and the caption has
@@ -56,28 +60,47 @@ def _strip_premium_tags(text):
     return re.sub(r"<tg-emoji[^>]*>.*?</tg-emoji>", "", text)
 
 
-def test_signal_caption_six_lines():
-    """a) Header, ONE blank line (Fix 51), then the five fields
-    in order, real values substituted, each field line ending
-    with ONE premium emoji (Fix 51 addition)."""
+def test_signal_caption_new_layout():
+    """a) Fix 89 (2026-12-05) supersedes the Fix 50/51 7-line
+    layout: ONE blank line between EVERY line, a Confidence line
+    (label + whole percent + star) when confidence is given,
+    and a final @LittleMatrix line with the premium crown.
+    Without confidence: 13 lines; with confidence=0.88: 15."""
     cap = format_signal_caption("NZDCHF_otc", "16:37", "CALL", mtg1=True)
     lines = cap.split("\n")
-    assert len(lines) == 7, lines
+    assert len(lines) == 13, lines
     assert lines[0].startswith("<b>") and lines[0].endswith("</b>"), lines[0]
     assert "AUTO LIVE SIGNAL" in lines[0] and "QUOTEX" in lines[0], lines[0]
-    assert lines[1] == "", lines  # Fix 51: blank line after the header
+    assert lines[1] == "", lines  # blank line after the header
     assert lines[2] == f"Pair: NZDCHF-OTC {pe('chart')}", lines[2]
-    assert lines[3] == f"Direction: CALL {pe('up')}", lines[3]
-    assert lines[4] == f"Time: 16:37 (UTC+6 Dhaka) {pe('hourglass')}", lines[4]
-    assert lines[5] == f"Timeframe: M1 {pe('lightning')}", lines[5]
-    assert lines[6] == f"Martingale: MTG1 {pe('refresh')}", lines[6]
+    assert lines[3] == "", lines
+    assert lines[4] == f"Direction: CALL {pe('up')}", lines[4]
+    assert lines[5] == "", lines
+    assert lines[6] == f"Time: 16:37 (UTC+6 Dhaka) {pe('hourglass')}", lines[6]
+    assert lines[7] == "", lines
+    assert lines[8] == f"Timeframe: M1 {pe('lightning')}", lines[8]
+    assert lines[9] == "", lines
+    assert lines[10] == f"Martingale: MTG1 {pe('refresh')}", lines[10]
+    assert lines[11] == "", lines
+    assert lines[12] == f"@LittleMatrix {pe('crown')}", lines[12]
+    # With confidence: the Confidence line sits between
+    # Martingale and @LittleMatrix, blank lines around it.
+    cap_c = format_signal_caption("NZDCHF_otc", "16:37", "CALL", mtg1=True,
+                                  confidence=0.88)
+    lines_c = cap_c.split("\n")
+    assert len(lines_c) == 15, lines_c
+    assert lines_c[10] == f"Martingale: MTG1 {pe('refresh')}", lines_c[10]
+    assert lines_c[11] == "", lines_c
+    assert lines_c[12] == f"Confidence : 88% {pe('star')}", lines_c[12]
+    assert lines_c[13] == "", lines_c
+    assert lines_c[14] == f"@LittleMatrix {pe('crown')}", lines_c[14]
     # Non-MTG1 signal: no invented "MTG1"; PUT gets the down arrow.
     cap2 = format_signal_caption("BTCUSD_otc", "09:02", "PUT", mtg1=False)
-    assert cap2.split("\n")[6] == f"Martingale: — {pe('refresh')}", cap2
-    assert cap2.split("\n")[3] == f"Direction: PUT {pe('down')}", cap2
+    assert cap2.split("\n")[10] == f"Martingale: — {pe('refresh')}", cap2
+    assert cap2.split("\n")[4] == f"Direction: PUT {pe('down')}", cap2
     assert cap2.split("\n")[2] == f"Pair: BTCUSD-OTC {pe('chart')}", cap2
     assert cap2.split("\n")[1] == "", cap2
-    print("PASS a) signal caption is header + blank line + 5 fields, in order")
+    print("PASS a) signal caption is header + blank lines + fields + Confidence + @LittleMatrix, in order")
 
 
 def test_header_bold_premium_diamond():
@@ -151,7 +174,7 @@ def test_result_and_summary_unchanged():
 
 
 if __name__ == "__main__":
-    test_signal_caption_six_lines()
+    test_signal_caption_new_layout()
     test_header_bold_premium_diamond()
     test_time_utc6_no_gmt()
     test_no_unicode_emoji()

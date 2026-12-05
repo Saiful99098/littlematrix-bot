@@ -16,7 +16,15 @@ Safety, in order:
 - One Quotex login at a time across the process (the collector's
   _CONNECT_LOCK): stream reconnects and collector runs never log in
   simultaneously.
-- Reconnects back off (10s -> 300s cap); a 429 rests 10 minutes.
+- Reconnects back off on the Fix 90 ladder (10s -> 30s -> 60s ->
+  120s -> 300s cap); the vendored WS client's own auto-reconnect
+  is disabled for the shared session (collector._build_client),
+  so this loop is the SINGLE reconnect authority — no more ~2s
+  reconnect bursts from the client's background loop. A 429
+  destroys the WS client first (killing its background retries),
+  then hard-rests 10 minutes, then 20, then 30 (cap), with ZERO
+  connection attempts during the rest — then exactly one retry.
+  A long clean run resets both the backoff and the 429 streak.
 - On (re)connect the stream tail-fills each asset from its last
   stored candle, so a disconnect gap is closed immediately; a
   tail-fill that stores nothing for stale assets retries once
@@ -83,6 +91,12 @@ _TAIL_FILL_SKIP_SECONDS = 120
 # Payout refresh interval (the owner, 2026-11-28): the live stream
 # refreshes the payout snapshot this often, reusing its own session.
 _PAYOUT_REFRESH_SECONDS = 120
+# Fix 92 (2026-12-05): SSID refresh interval — every 30 minutes the
+# poll loop asks the live authenticated session for a fresh SSID
+# token (one digest GET, no login) and saves it when Quotex issues
+# a new one. Only while the WS is connected (the loop returns early
+# on disconnect), so a dead session never refreshes.
+_SSID_REFRESH_SECONDS = 1800
 # Fix 83: minimum seconds between live-ticks publishes (see
 # _publish_live_ticks). The viewer refreshes every 10 s, so 5 s
 # stays 2x fresher than it needs — the old code published on EVERY
@@ -115,6 +129,17 @@ _FLOW_RESUMED_KEEP = 10
 # waits 10s (was 30s) so a disconnect gap heals faster; a flapping
 # connection still doubles up to the 300s cap.
 _RECONNECT_BACKOFF_SECONDS = 10
+# Fix 90 (2026-12-05): the non-429 reconnect backoff LADDER.
+# 10s -> 30s -> 60s -> 120s -> 300s (cap) — the old doubling
+# (10 -> 20 -> 40 -> ...) was replaced because the vendored WS
+# client's own 1s-base retries produced ~2s reconnect bursts;
+# the ladder is the loop's own pacing now that the client's
+# auto-reconnect is disabled (collector._build_client).
+_RECONNECT_BACKOFF_LADDER = (10, 30, 60, 120, 300)
+# Fix 90 (2026-12-05): the 429 rest LADDER — 10 min, then 20,
+# then 30 (cap). Consecutive 429s escalate; a long clean run (or
+# any non-429 outcome) resets the streak to the 10-minute rest.
+_RATE_LIMITED_REST_SECONDS = (600, 1200, 1800)
 # Fix 84 (the owner, 2026-12-04): login-blocked (403) cooldown.
 # A 403 is not a transient disconnect — Quotex is refusing logins,
 # and every retry extends the block (the stream retried every
@@ -678,6 +703,10 @@ async def _poll_loop(db, session, sleep, assets=(), never_cool=None):
     # reuses its own already-connected session (no extra Quotex
     # login) to refresh the payout snapshot every 2 minutes.
     last_payout_at = 0.0  # 0 -> refresh on the first poll
+    # Fix 92: SSID refresh — 0 -> attempt on the first poll (the
+    # live self-test: the log shows at once whether Quotex issues
+    # a new token on re-call), then every 30 minutes.
+    last_ssid_refresh_at = 0.0
     # Fix 83: live-ticks publish throttle (see _publish_live_ticks):
     # publish at most once every _LIVE_PUBLISH_MIN_SECONDS and
     # only when the payload changed.
@@ -907,6 +936,22 @@ async def _poll_loop(db, session, sleep, assets=(), never_cool=None):
         if time.monotonic() - last_payout_at >= _PAYOUT_REFRESH_SECONDS:
             last_payout_at = time.monotonic()
             await _capture_payouts(db, session)
+        # Fix 92: SSID refresh — every 30 minutes, ask the live
+        # authenticated session for a fresh token (one digest GET,
+        # no login) and save it when Quotex issues a new one, so a
+        # later Worker restart reuses the fresh token instead of
+        # needing a manual inject. Best-effort: a failed refresh is
+        # just a log line (refresh_ssid never raises), and a
+        # session without refresh_ssid (test fakes) is skipped.
+        if time.monotonic() - last_ssid_refresh_at >= _SSID_REFRESH_SECONDS:
+            last_ssid_refresh_at = time.monotonic()
+            refresh = getattr(session, "refresh_ssid", None)
+            if callable(refresh):
+                try:
+                    await refresh()
+                except Exception as exc:  # noqa: BLE001 - refresh must not kill the loop
+                    logger.warning("live stream: Fix 92 SSID refresh "
+                                   "failed: %s", exc)
         if time.monotonic() - last_any > stale_after:
             logger.warning("live stream: stale — no new candle for %d "
                            "minutes, reconnecting",
@@ -1012,6 +1057,25 @@ async def _poll_loop(db, session, sleep, assets=(), never_cool=None):
                     return
 
 
+async def _destroy_websocket(session):
+    """Fix 90: kill the WS client (its background retry loop)
+    without logging out. Prefers session.destroy_websocket()
+    (SharedQuotexSession); falls back to session.close() for
+    sessions without it. Best-effort, never raises — a failed
+    destroy must not skip the 429 rest that follows it."""
+    try:
+        destroy = getattr(session, "destroy_websocket", None)
+        if callable(destroy):
+            await destroy()
+            return
+        close = getattr(session, "close", None)
+        if callable(close):
+            await close()
+    except Exception as exc:  # noqa: BLE001 - destroy must not kill the loop
+        logger.warning("live stream: WS destroy failed (continuing "
+                       "to rest): %s", exc)
+
+
 async def live_stream_loop(db=None, session_factory=None, sleep=None):
     """Keep the live candle stream running forever. Never raises out
     of the loop — disconnects back off and reconnect, a 429 rests
@@ -1023,11 +1087,20 @@ async def live_stream_loop(db=None, session_factory=None, sleep=None):
     connect() prefers the live session (no new login while it is
     alive) and the shared session is never closed here, so a
     reconnect reuses the same login.
+
+    Fix 90: a 429 destroys the WS client first (killing the
+    vendored client's background retry loop), then hard-rests
+    10 -> 20 -> 30 minutes with ZERO connection attempts, then
+    exactly one retry. Non-429 disconnects back off on the
+    10 -> 30 -> 60 -> 120 -> 300s ladder.
     """
     db = db or candles_db.get_candle_db()
     session_factory = session_factory or get_shared_session
     sleep = sleep or asyncio.sleep
-    backoff = _RECONNECT_BACKOFF_SECONDS
+    backoff_idx = 0
+    # Consecutive 429s — the rest escalates with this streak
+    # (Fix 90); a long clean run (or any non-429 outcome) resets it.
+    rate_streak = 0
     # Consecutive login-blocked (403) failures — the 403 cooldown
     # doubles with this streak (Fix 84); a long clean run resets it.
     blocked_streak = 0
@@ -1073,18 +1146,35 @@ async def live_stream_loop(db=None, session_factory=None, sleep=None):
             _safe_set_state(db, "live_stream_status", "connected")
             run_started = time.monotonic()
             await _poll_loop(db, session, sleep, assets, never_cool)
-            # A long clean run resets the backoff (and the 403
-            # streak); a flapping connection keeps doubling it
-            # (up to 5 minutes).
+            # A long clean run resets the backoff ladder (and the
+            # 403 streak and the 429 streak); a flapping connection
+            # keeps climbing it (up to 5 minutes).
             if time.monotonic() - run_started > 300:
-                backoff = _RECONNECT_BACKOFF_SECONDS
+                backoff_idx = 0
                 blocked_streak = 0
+                rate_streak = 0
             logger.warning("live stream: disconnected, reconnecting")
         except quotex_client.QuotexRateLimited:
-            logger.warning("live stream: 429 — resting 10 minutes")
-            note_login_throttle(600)
-            await sleep(600)
-            backoff = _RECONNECT_BACKOFF_SECONDS
+            # Fix 90: a 429 MUST actually stop all retries. The
+            # old code only slept here while the vendored client's
+            # own background loop kept retrying upgrades (the
+            # 2026-12-05 storm: ~28 reconnects ~2s apart, then
+            # 429s). Destroy the WS client first (kills its
+            # background retry loop — no logout, SSID kept), then
+            # hard-rest with ZERO connection attempts: 10 min, then
+            # 20, then 30 (cap) on consecutive 429s. The loop's
+            # next iteration is exactly ONE retry. The full rest is
+            # recorded in the shared throttle so the collector,
+            # Catch-Up and Fill Gaps defer too (Fix 87).
+            rate_streak += 1
+            rest = _RATE_LIMITED_REST_SECONDS[min(rate_streak - 1, 2)]
+            logger.warning("live stream: 429 — destroying WS client, "
+                           "resting %d minutes (streak %d)",
+                           rest // 60, rate_streak)
+            await _destroy_websocket(session)
+            note_login_throttle(rest)
+            await sleep(rest)
+            backoff_idx = 0
             blocked_streak = 0
             continue
         except quotex_client.QuotexLoginThrottled:
@@ -1093,26 +1183,33 @@ async def live_stream_loop(db=None, session_factory=None, sleep=None):
             # (connect() would only defer again). Sleep out the
             # remaining throttle (at most 10 minutes), then retry;
             # the next connect() finds no saved SSID and does one
-            # full login once the throttle clears.
+            # full login once the throttle clears. The 429 streak
+            # is NOT reset here — a defer is still the same 429
+            # episode, not a fresh outcome.
             wait = int(login_throttle_seconds_left())
             wait = max(60, min(wait, 600)) if wait > 0 else 600
             logger.warning("live stream: login throttled — resting "
                            "%d seconds", wait)
             await sleep(wait)
-            backoff = _RECONNECT_BACKOFF_SECONDS
+            backoff_idx = 0
             blocked_streak = 0
             continue
         except Exception as exc:
             if is_rate_limited(exc):
                 # A WS-upgrade 429 arrives as a plain RuntimeError
                 # ("Refused WebSocket upgrade: 429"), not as
-                # QuotexRateLimited — rest the same 10 minutes
-                # instead of retrying on the short backoff.
-                logger.warning("live stream: 429 (%s) — resting "
-                               "10 minutes", exc)
-                note_login_throttle(600)
-                await sleep(600)
-                backoff = _RECONNECT_BACKOFF_SECONDS
+                # QuotexRateLimited — destroy + rest exactly like a
+                # 429 (Fix 90), instead of retrying on the short
+                # backoff.
+                rate_streak += 1
+                rest = _RATE_LIMITED_REST_SECONDS[min(rate_streak - 1, 2)]
+                logger.warning("live stream: 429 (%s) — destroying "
+                               "WS client, resting %d minutes "
+                               "(streak %d)", exc, rest // 60, rate_streak)
+                await _destroy_websocket(session)
+                note_login_throttle(rest)
+                await sleep(rest)
+                backoff_idx = 0
                 blocked_streak = 0
                 continue
             if is_login_blocked(exc):
@@ -1124,6 +1221,7 @@ async def live_stream_loop(db=None, session_factory=None, sleep=None):
                 # fed meanwhile. Also recorded in the shared throttle
                 # state so Catch-Up and Fill Gaps defer.
                 blocked_streak += 1
+                rate_streak = 0
                 cooldown = min(
                     _LOGIN_BLOCKED_FIRST_COOLDOWN_SECONDS
                     * (2 ** (blocked_streak - 1)),
@@ -1134,10 +1232,11 @@ async def live_stream_loop(db=None, session_factory=None, sleep=None):
                     "%d minutes (streak %d) so the throttle can clear",
                     cooldown // 60, blocked_streak)
                 await sleep(cooldown)
-                backoff = _RECONNECT_BACKOFF_SECONDS
+                backoff_idx = 0
                 continue
             logger.warning("live stream: %s", exc)
             blocked_streak = 0
+            rate_streak = 0
         finally:
             _safe_set_state(db, "live_stream_status", "reconnecting")
             # Stop the background tail-fill before closing the session
@@ -1156,5 +1255,8 @@ async def live_stream_loop(db=None, session_factory=None, sleep=None):
                     await session.close()
                 except Exception:
                     pass
-        await sleep(backoff)
-        backoff = min(backoff * 2, 300)
+        # Fix 90: non-429 reconnects climb the backoff ladder
+        # (10 -> 30 -> 60 -> 120 -> 300s cap) instead of doubling.
+        await sleep(_RECONNECT_BACKOFF_LADDER[backoff_idx])
+        backoff_idx = min(backoff_idx + 1,
+                          len(_RECONNECT_BACKOFF_LADDER) - 1)

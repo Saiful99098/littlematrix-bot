@@ -425,14 +425,39 @@ class SharedQuotexSession:
         self._client_factory = client_factory
 
     def _build_client(self):
-        """A fresh Quotex client (bot credentials + proxy + host)."""
+        """A fresh Quotex client (bot credentials + proxy + host).
+
+        Fix 90 (2026-12-05): the client's own auto-reconnect is
+        DISABLED (ReconnectPolicy(enabled=False)). The vendored
+        WebsocketClient.run_forever retried a dropped socket on its
+        own 1s -> 30s backoff — on 2026-12-05 the server closed the
+        socket ~0.65s after every connect, so the client hammered
+        ~28 reconnects ~2s apart until Quotex answered 429, while
+        the live-stream loop's own 10-minute 429 rest never stopped
+        those background retries (the Fix 84 limitation). The
+        live-stream loop is now the SINGLE reconnect authority
+        (backoff ladder + escalating 429 rest in live_stream.py);
+        the client never retries on its own. Every job still calls
+        connect() before using the session, so a dead socket is
+        rebuilt (saved SSID, no new login) on the next job — the
+        Fix 88 prefer-live path is unchanged. Set as an attribute
+        after construction (not a constructor kwarg) so injected
+        test factories keep working.
+        """
+        from pyquotex.qxtypes import ReconnectPolicy
         from pyquotex.stable_api import Quotex
 
         factory = self._client_factory or Quotex
-        return factory(email=config.QUOTEX_EMAIL,
-                       password=config.QUOTEX_PASSWORD,
-                       proxies=config.quotex_proxies_dict(),
-                       host=config.QUOTEX_HOST)
+        client = factory(email=config.QUOTEX_EMAIL,
+                         password=config.QUOTEX_PASSWORD,
+                         proxies=config.quotex_proxies_dict(),
+                         host=config.QUOTEX_HOST)
+        try:
+            client.reconnect_policy = ReconnectPolicy(enabled=False)
+        except Exception as exc:
+            logger.warning("collector: could not disable client "
+                           "auto-reconnect: %s", exc)
+        return client
 
     async def _connect_client(self):
         """One client.connect() under the login lock."""
@@ -496,6 +521,107 @@ class SharedQuotexSession:
                 pass
             self.client = None
         self.connected = False
+
+    async def destroy_websocket(self):
+        """Fix 90 (2026-12-05): destroy ONLY the WebSocket client.
+
+        Kills the vendored client's background retry loop (its
+        run_forever task + socket) so a 429 rest is a REAL rest
+        with ZERO connection attempts — on 2026-12-05 the stream's
+        "resting 10 minutes" warning fired while the client's own
+        loop kept retrying upgrades in the background, extending
+        the throttle. This is NOT a logout and NOT a session close:
+        no logout endpoint is called, the saved SSID is NOT wiped
+        (a 429 is a rate limit, not a dead SSID), and the browser
+        session is simply dropped with the client object. The next
+        connect() rebuilds a fresh client and re-injects the saved
+        SSID (WS-only open, no HTTP login) — the Fix 88 one-login
+        acceptance is unchanged. Never raises.
+        """
+        try:
+            await self._close_client_quietly()
+            logger.info("collector: WS client destroyed (Fix 90 — "
+                        "background retries stopped; session NOT "
+                        "logged out, SSID kept)")
+        except Exception as exc:
+            logger.warning("collector: WS destroy failed: %s", exc)
+
+    async def refresh_ssid(self):
+        """Fix 92 (2026-12-05): ask Quotex for a FRESH SSID token
+        using the LIVE authenticated session — NO full HTTP login.
+
+        The owner asked for this in plain words: build it so
+        Quotex understands the bot wants to log in, and gives it
+        the SSID. That is exactly what this does — it re-issues
+        the SAME call the login flow itself makes right after
+        sign-in (success_login -> Login.get_profile): one
+        authenticated GET to /api/v1/cabinets/digest with the
+        session cookies, and the response carries data.token.
+        The difference from a login: no sign-in page is opened,
+        no credentials are POSTed, no OTP, no authenticate() and
+        no reconnect() — the already-logged-in session just asks
+        for its token again. The GET goes through the proxy
+        (the Login Browser is built with api.proxies), the same
+        way the WS upgrade and the HTTP tail-fill already work
+        from Render — the 403 lives on the login's access-page
+        GET, not on an authenticated API call.
+
+        Returns True when Quotex issued a NEW token (different
+        from the current SSID) — the in-memory session and the
+        DB store (collector_state quotex_ssid) are updated, so a
+        later Worker restart reuses the fresh token instead of
+        needing a manual inject. Returns False when the digest
+        returns the SAME token, no token, or the call errors —
+        the current SSID is kept untouched (no overwrite, no
+        login attempt, no crash). Never raises. The token value
+        is never logged — only its length.
+        """
+        try:
+            client = self.client
+            if client is None or not self.connected:
+                return False
+            api = getattr(client, "api", None)
+            if api is None:
+                return False
+            # A rejected SSID (auth FAILED) is dead — asking for a
+            # new token from that session is pointless; the
+            # reconnect path wipes it and does one full login.
+            if self.auth_failed():
+                return False
+            old_token = (getattr(client, "session_data", None) or {}).get("token")
+            if not old_token:
+                return False
+            login = getattr(api, "login", None)
+            if login is None:
+                return False
+            # One authenticated digest GET. Login.get_profile()
+            # stores a returned token in api.session_data["token"]
+            # and nothing else — it never logs in.
+            await login.get_profile()
+            try:
+                await login.close()
+            except Exception:
+                pass
+            new_token = (getattr(api, "session_data", None) or {}).get("token")
+            if new_token and new_token != old_token:
+                # Sync into the client's session_data (the same
+                # dict object on the real client; be explicit for
+                # fakes) and persist it — DB first, file second.
+                try:
+                    client.session_data["token"] = new_token
+                except Exception:
+                    pass
+                self._save_current_ssid()
+                logger.info("collector: Fix 92 — Quotex issued a fresh "
+                            "SSID token (len %d) — saved to DB",
+                            len(new_token))
+                return True
+            logger.info("collector: Fix 92 — digest returned no new "
+                        "SSID token (same/missing) — keeping current SSID")
+            return False
+        except Exception as exc:  # noqa: BLE001 - refresh must not kill the loop
+            logger.warning("collector: Fix 92 — SSID refresh failed: %s", exc)
+            return False
 
     async def connect(self):
         # Fix 87 (2026-12-04): Quotex is refusing logins right now

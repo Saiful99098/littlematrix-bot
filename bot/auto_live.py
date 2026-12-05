@@ -40,6 +40,7 @@ from .signal_engine import (
     ai_next_signal,
     candle_direction,
     display_asset,
+    history_win_rate,
     normalize_candle,
 )
 
@@ -395,32 +396,110 @@ async def _send_photo_or_text(bot, chat_id, png, caption, what):
         return False
 
 
-def format_signal_caption(asset, hhmm, direction, mtg1=False):
+def format_signal_caption(asset, hhmm, direction, mtg1=False,
+                            confidence=None):
     """Auto Live SIGNAL caption (Fix 50, the owner 2026-11-30):
     a bold header with the premium diamond on both sides, then
-    ONE blank line (Fix 51, the owner 2026-11-30), then Pair /
-    Direction / Time (Dhaka, UTC+6) / Timeframe / Martingale —
-    each field line ends with ONE premium emoji (Fix 51 addition,
-    the owner 2026-11-30): Pair chart, Direction up (CALL) /
-    down (PUT), Time hourglass, Timeframe lightning, Martingale
-    refresh. `hhmm` is the signal's Dhaka time. The RESULT
-    caption and the 5-signal summary are unchanged."""
+    ONE blank line between EVERY line (Fix 89, the owner
+    2026-12-05 — before Fix 89 the gap was only after the
+    header): Pair / Direction / Time (Dhaka, UTC+6) / Timeframe /
+    Martingale — each field line ends with ONE premium emoji
+    (Fix 51 addition, the owner 2026-11-30): Pair chart,
+    Direction up (CALL) / down (PUT), Time hourglass, Timeframe
+    lightning, Martingale refresh. Fix 89 adds a Confidence line
+    — the 8-day history win rate from the 4th AI check as a
+    whole percent, with a space before the colon and the premium
+    star (the owner, 2026-12-05: the TEXT is just the label +
+    the percent, no day breakdown — the star is the line's
+    premium emoji like every other field line) — and a final
+    @LittleMatrix line with the premium crown (pe("contact")
+    does not exist — that ID lives under pe("message") — so the
+    crown is the username line's emoji).
+    `confidence` is the 0.0-1.0 rate and None OMITS the line
+    (never a fake number). `hhmm` is the signal's Dhaka time.
+    The RESULT caption and the 5-signal summary are unchanged."""
     martingale = "MTG1" if mtg1 else "—"
     direction_emoji = pe("up") if direction == "CALL" else pe("down")
-    return (
-        f"<b>{pe('diamond')} — AUTO LIVE SIGNAL • QUOTEX — {pe('diamond')}</b>\n\n"
-        f"Pair: {display_asset(asset)} {pe('chart')}\n"
-        f"Direction: {direction} {direction_emoji}\n"
-        f"Time: {hhmm} (UTC+6 Dhaka) {pe('hourglass')}\n"
-        f"Timeframe: M1 {pe('lightning')}\n"
-        f"Martingale: {martingale} {pe('refresh')}")
+    lines = [
+        f"<b>{pe('diamond')} — AUTO LIVE SIGNAL • QUOTEX — {pe('diamond')}</b>",
+        f"Pair: {display_asset(asset)} {pe('chart')}",
+        f"Direction: {direction} {direction_emoji}",
+        f"Time: {hhmm} (UTC+6 Dhaka) {pe('hourglass')}",
+        f"Timeframe: M1 {pe('lightning')}",
+        f"Martingale: {martingale} {pe('refresh')}",
+    ]
+    if confidence is not None:
+        lines.append(f"Confidence : {int(round(confidence * 100))}% "
+                     f"{pe('star')}")
+    lines.append(f"@LittleMatrix {pe('crown')}")
+    return "\n\n".join(lines)
+
+
+def _shadow_check(db, asset, minute_key, direction, min_wr):
+    """Fix 89 (2026-12-05): SHADOW MODE for the learned-score gate
+    — log only, NEVER block a signal. Called after the 4 checks
+    passed and before the signal is sent. When learning is not
+    active (not ready, or the admin toggle is OFF) it returns at
+    once with no record. Otherwise it resolves the closest usable
+    learned setting (10 days — the closest usable window to Auto
+    Live's 8, since the 5-day setting stores nothing), takes the
+    first resolved setting that has a stored row (best-first),
+    and records the check in auto_live_shadow (score NULL when
+    no row exists — fail-open). would_block is True ONLY when a
+    row exists AND its score is below min_wr. Returns
+    (score, would_block). Never raises: any error returns
+    (None, False) and the caller still sends the signal. One
+    indexed DB query + one insert, no login, no network."""
+    try:
+        from . import learning
+        if not learning.is_learning_active(db):
+            return None, False
+        sent_date = minute_key[:10]
+        hhmm = minute_key[11:16]
+        pct = int(round(min_wr * 100))
+        settings = learning.resolve_setting(10, pct)
+        key = (candles_db.normalize_asset_name(asset), hhmm, direction)
+        rows = (db.get_learned_scores([key], settings)
+                if settings else {})
+        score = None
+        for setting in settings:
+            row = rows.get(key + (setting,))
+            if row is not None:
+                score = row[0]
+                break
+        would_block = bool(score is not None and score < min_wr)
+        try:
+            db.record_auto_live_shadow(sent_date, asset, hhmm, direction,
+                                       score, min_wr, would_block)
+        except Exception as exc:
+            logger.warning("auto live: shadow record failed (ignored): %s",
+                           exc)
+        logger.info("auto live: shadow %s %s %s score=%s min_wr=%.2f "
+                    "would_block=%s",
+                    asset, hhmm, direction,
+                    f"{score:.2f}" if score is not None else "no score",
+                    min_wr, would_block)
+        return score, would_block
+    except Exception as exc:
+        logger.warning("auto live: shadow check failed (ignored): %s", exc)
+        return None, False
 
 
 async def _send_signal(bot, db, uid, asset, minute_key, direction, now,
                        mtg1=False, extra_chats=()):
     candles = _recent_chart_candles(db, asset, now)
     hhmm = minute_key[11:16]
-    caption = format_signal_caption(asset, hhmm, direction, mtg1=mtg1)
+    # Fix 89 (2026-12-05): Confidence = the 8-day history win rate
+    # from the 4th AI check (history_win_rate mirrors that check;
+    # ai_next_signal's return tuple is unchanged). None — too
+    # little history — omits the line, never a fake number.
+    try:
+        confidence = history_win_rate(db, asset, hhmm,
+                                      AUTO_LIVE_HISTORY_DAYS, now)
+    except Exception:
+        confidence = None
+    caption = format_signal_caption(asset, hhmm, direction, mtg1=mtg1,
+                                    confidence=confidence)
     try:
         png = draw_candles_png(
             candles, title=f"{display_asset(asset)} {hhmm} M1 {direction}")
@@ -743,6 +822,15 @@ async def _auto_live_tick(bot, db, now_fn=None):
             continue
         if not direction:
             continue  # no signal this minute — the point of the filter
+        # Fix 89 (2026-12-05): SHADOW MODE for the learned-score
+        # gate — log only, NEVER block. _shadow_check never raises
+        # (fail-open inside too); the extra try/except is belt and
+        # braces so a shadow failure can never stop _send_signal.
+        try:
+            _shadow_check(db, asset, minute_key, direction, min_wr)
+        except Exception as exc:
+            logger.warning("auto live: shadow check failed (ignored): %s",
+                           exc)
         try:
             mtg1 = users_db.get_auto_mtg1(uid)
         except Exception:

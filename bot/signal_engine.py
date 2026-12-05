@@ -669,6 +669,29 @@ def ai_next_signal(db, asset, now=None, min_agree=4, history_days=5,
     return None, checks, len(recent)
 
 
+def history_win_rate(db, asset, hhmm, history_days, now=None):
+    """Fix 89 (2026-12-05): the history win rate behind check 4 of
+    ai_next_signal() — the `hhmm` minute over the past
+    `history_days` completed days, majority vote. Returns the win
+    rate (0.0-1.0) when the vote has a direction with at least 3
+    voting days, else None (too little history / tie / only
+    DOJI). This mirrors check 4's vote exactly (same dates, same
+    get_candle lookups, same majority_vote) WITHOUT changing
+    ai_next_signal()'s return tuple, so Auto Live calls it
+    separately to show Confidence in its caption; the AI Signal
+    button never calls it and its behaviour is unchanged."""
+    dates, _ = available_signal_dates(db, asset, history_days, now=now)
+    dirs = []
+    for date in dates:
+        c = db.get_candle(asset, date, hhmm)
+        if c is not None:
+            dirs.append(candle_direction(c))
+    direction, win_rate, calls, puts = majority_vote(dirs)
+    if direction and (calls + puts) >= 3:
+        return win_rate
+    return None
+
+
 def generate_prev_minute_signals(days_data, asset, start="00:00",
                                  end="23:59", mode="BLACKOUT",
                                  min_win_rate=MIN_WIN_RATE):

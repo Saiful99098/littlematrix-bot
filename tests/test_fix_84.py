@@ -23,8 +23,10 @@ Three things were wrong:
 Tests:
 a) a 403 cools down 10 min, then 20, then 30 (cap) — not 10s.
 b) a WS-upgrade 429 (plain RuntimeError) rests 10 min like a 429.
-c) a transient error keeps the short 10s -> 20s -> 40s backoff.
-d) a QuotexRateLimited 429 still rests 10 min (unchanged).
+c) a transient error keeps the short backoff — the Fix 90 ladder
+   10s -> 30s -> 60s (was 10s -> 20s -> 40s doubling before Fix 90).
+d) a QuotexRateLimited 429 still rests 10 min on the first 429
+   (unchanged; Fix 90 escalates later 429s to 20/30 min).
 e) the never-ticked trigger confirms first: no reconnect at 200s,
    reconnect only after grace + 60s confirmation.
 f) Catch-Up defers (0 sessions) while the login throttle is active.
@@ -172,8 +174,9 @@ def test_fix84_ws_upgrade_429_rests():
 
 
 def test_fix84_transient_keeps_short_backoff():
-    """c) A transient (non-throttle) error keeps the short 10s ->
-    20s -> 40s backoff — the cooldown is only for 403/429."""
+    """c) A transient (non-throttle) error keeps the short backoff
+    — the Fix 90 ladder 10s -> 30s -> 60s (was 10 -> 20 -> 40s
+    doubling before Fix 90). The cooldown is only for 403/429."""
     db, tmp = _tmp_db()
     calls = {"connects": 0}
 
@@ -186,9 +189,10 @@ def test_fix84_transient_keeps_short_backoff():
             db=db, session_factory=factory, sleep=sleep))
     except _StopLoop:
         pass
-    assert sleep.sleeps == [10, 20, 40], sleep.sleeps
+    assert sleep.sleeps == [10, 30, 60], sleep.sleeps
     assert calls["connects"] == 3, calls
-    print("PASS Fix 84c) transient error keeps 10 -> 20 -> 40s backoff")
+    print("PASS Fix 84c) transient error keeps 10 -> 30 -> 60s backoff "
+          "(Fix 90 ladder)")
 
 
 def test_fix84_rate_limited_still_rests():
@@ -433,7 +437,7 @@ def main():
          test_fix84_403_cools_down),
         ("(b) WS-upgrade 429 rests 600s",
          test_fix84_ws_upgrade_429_rests),
-        ("(c) transient keeps 10 -> 20 -> 40s",
+        ("(c) transient keeps 10 -> 30 -> 60s (Fix 90 ladder)",
          test_fix84_transient_keeps_short_backoff),
         ("(d) QuotexRateLimited still rests 600s",
          test_fix84_rate_limited_still_rests),

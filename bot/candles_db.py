@@ -178,6 +178,24 @@ CREATE TABLE IF NOT EXISTS auto_live_sent (
     verified INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (sent_date, asset, minute, direction)
 );
+-- Fix 89 (the owner, 2026-12-05) — SHADOW MODE for the
+-- learned-score gate: every Auto Live signal the 4 checks passed
+-- gets one row with the learned score that WOULD have gated it
+-- (NULL when no learned row exists) and whether it would have
+-- been blocked. The gate never blocks in shadow mode; after 3-5
+-- days this table joins to auto_live_sent on (sent_date, asset,
+-- minute, direction) for the analysis, and the morning verifier
+-- supplies the outcome — it is NOT verified here.
+CREATE TABLE IF NOT EXISTS auto_live_shadow (
+    sent_date TEXT NOT NULL,
+    asset TEXT NOT NULL,
+    minute TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    score REAL,
+    min_wr REAL NOT NULL,
+    would_block INTEGER NOT NULL,
+    PRIMARY KEY (sent_date, asset, minute, direction)
+);
 -- Fix 76 (the owner, 2026-12-03) — Checker / Backtest Lab
 -- feedback. Until Fix 76 the morning verifier only knew the
 -- FS lists (fs_generated) and the sent Auto Live signals
@@ -1521,6 +1539,34 @@ class CandleDB:
         cur = self._execute(
             sql, (sent_date, normalize_asset_name(asset), minute, direction,
                   (int(payout) if payout is not None else None)))
+        return (cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0
+                else 1)
+
+    def record_auto_live_shadow(self, sent_date, asset, minute, direction,
+                                score, min_wr, would_block):
+        """Fix 89 (2026-12-05): record one SHADOW-MODE learned-score
+        gate check for a signal the 4 checks already passed.
+        Duplicates (same signal checked twice) are ignored — one
+        row per signal. `score` is None when no learned row exists
+        for the slot (fail-open, never blocks); `would_block` is 1
+        only when a stored score is below min_wr. The outcome is
+        NOT verified here — the morning verifier checks
+        auto_live_sent, and this table joins to it on
+        (sent_date, asset, minute, direction)."""
+        if self.backend == "postgres":
+            sql = ("INSERT INTO auto_live_shadow (sent_date, asset, minute, "
+                   "direction, score, min_wr, would_block) "
+                   "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                   "ON CONFLICT (sent_date, asset, minute, direction) "
+                   "DO NOTHING")
+        else:
+            sql = ("INSERT OR IGNORE INTO auto_live_shadow (sent_date, asset, "
+                   "minute, direction, score, min_wr, would_block) "
+                   "VALUES (?, ?, ?, ?, ?, ?, ?)")
+        cur = self._execute(
+            sql, (sent_date, normalize_asset_name(asset), minute, direction,
+                  (float(score) if score is not None else None),
+                  float(min_wr), 1 if would_block else 0))
         return (cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0
                 else 1)
 
