@@ -31,11 +31,13 @@ f) Catch-Up defers (0 sessions) while the login throttle is active.
 g) the throttle-state helpers (note/active/left/clear, longer wins).
 h) the classification helpers (429 vs 403 vs transient).
 i) the WS upgrade-refused backoff helper (60s for 429/403, else None).
-j) Fill Gaps defers (no login) while the login throttle is active.
+j) Fill Gaps never logs in (Fix 88): it writes a pending flag
+   for the Collector Worker, throttle or not.
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import sys
 import tempfile
@@ -380,8 +382,10 @@ class _RecordingBot:
 
 
 def test_fix84_gap_fill_defers_while_throttled():
-    """j) Fill Gaps defers (no login at all) while the login
-    throttle is active — the owner is told to retry later."""
+    """j) Fill Gaps never logs in — even while the login throttle
+    is active it just writes a pending gapfill_request flag for
+    the Collector Worker (Fix 88 split: the main bot has no
+    Quotex session at all, so the throttle is irrelevant here)."""
     db, tmp = _tmp_db()
     date = "2026-11-27"
     now = datetime(2026, 11, 27, 19, 30, tzinfo=DHAKA)
@@ -389,9 +393,12 @@ def test_fix84_gap_fill_defers_while_throttled():
     _load_today_with_gaps(db, "USDPHP_otc", date, gap_hhmms,
                           seed_base=100, up_to="19:30")
     assert db.count_candles("USDPHP_otc", date) < 1440
-    calls = {"connects": 0}
+    calls = {"sessions": 0, "connects": 0}
 
     class _CountingSession:
+        def __init__(self, *args, **kwargs):
+            calls["sessions"] += 1
+
         async def connect(self):
             calls["connects"] += 1
             return True
@@ -401,17 +408,23 @@ def test_fix84_gap_fill_defers_while_throttled():
 
     bot = _RecordingBot()
     collector.note_login_throttle(600)
+    old_session = collector.SharedQuotexSession
+    collector.SharedQuotexSession = _CountingSession
     try:
         result = asyncio.run(handlers._gap_fill_job(
-            bot, 999, db=db,
-            session_factory=lambda: _CountingSession(), now=now))
+            bot, 999, db=db, user_id=999, now=now))
     finally:
+        collector.SharedQuotexSession = old_session
         collector.clear_login_throttle()
-    assert result is None, result
-    assert calls["connects"] == 0, calls
-    assert any("throttled" in (t or "") for t in bot.edits), bot.edits
-    print("PASS Fix 84j) Fill Gaps defers while throttled "
-          "(0 logins)")
+    assert isinstance(result, dict), result
+    assert calls == {"sessions": 0, "connects": 0}, calls
+    flag = json.loads(db.get_state("gapfill_request"))
+    assert flag["status"] == "pending", flag
+    assert flag["date"] == date, flag
+    assert any("Gap-fill requested" in (t or "") for t in bot.edits), \
+        bot.edits
+    print("PASS Fix 84j) Fill Gaps writes a flag, never logs in "
+          "(0 logins, throttle or not)")
 
 
 def main():
@@ -434,7 +447,7 @@ def main():
          test_fix84_classification_helpers),
         ("(i) WS upgrade-refused backoff helper",
          test_fix84_ws_upgrade_backoff_helper),
-        ("(j) Fill Gaps defers while throttled",
+        ("(j) Fill Gaps writes a flag, never logs in",
          test_fix84_gap_fill_defers_while_throttled),
     ]
     failed = 0

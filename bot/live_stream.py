@@ -50,6 +50,7 @@ from .collector import (
     day_window_utc,
     dhaka_now,
     fetch_seconds_back,
+    get_shared_session,
     is_login_blocked,
     is_rate_limited,
     login_throttle_seconds_left,
@@ -57,7 +58,9 @@ from .collector import (
     is_otc_asset,
     is_weekend_dhaka,
     recent_otc_assets_missing,
+    register_stream_assets,
     rows_from_raw,
+    stream_subscriptions,
 )
 
 logger = logging.getLogger("littlematrix.live_stream")
@@ -585,7 +588,9 @@ async def _poll_loop(db, session, sleep, assets=(), never_cool=None):
     period = config.LIVE_STREAM_PERIOD
     poll = config.LIVE_STREAM_POLL_SECONDS
     stale_after = config.LIVE_STREAM_STALE_MINUTES * 60
-    n_assets = len(assets)
+    # Fix 88: n_assets is recomputed every poll (see the loop) —
+    # the shared asset set grows when the collector subscribes a
+    # new asset mid-run.
     never_cool = never_cool if never_cool is not None else {}
     # Fix 84: never-ticked suspects — {asset: monotonic time first
     # suspected}. An asset is only a reconnect reason once it stays
@@ -621,37 +626,44 @@ async def _poll_loop(db, session, sleep, assets=(), never_cool=None):
     # open-assets list, so a subscribed asset in this set is one
     # whose subscription is broken, not one whose market is shut.
     expected = {}
-    if assets:
-        now_ts = time.time()
-        for asset in assets:
-            try:
-                prev = db.last_candle(asset)
-            except Exception:
-                prev = None
-            if not prev or prev.get("ts") is None:
-                continue
-            try:
-                age = now_ts - prev["ts"].timestamp()
-            except Exception:
-                continue
-            if age < _NEVER_TICKED_RECENT_SECONDS:
-                expected[asset] = prev["ts"]
     # Tick-filter reference prices (the owner, 2026-11-28): the last
     # accepted price per asset, seeded from the DB's last candle
     # close so the first tick of a run is judged against real data.
     last_price = {}
     suspects = {}
+
+    def _seed_asset(asset):
+        """Seed expected/last_price for one asset from the DB's last
+        candle. Called for every asset at startup, and again for
+        any asset the collector's refresh subscribes mid-run
+        (Fix 88) — so a new asset is covered by the never-ticked
+        check and the tick filter from its first poll. One DB read
+        per asset, once."""
+        try:
+            prev = db.last_candle(asset)
+        except Exception:
+            prev = None
+        if not prev or prev.get("ts") is None:
+            return
+        try:
+            age = time.time() - prev["ts"].timestamp()
+        except Exception:
+            return
+        if age < _NEVER_TICKED_RECENT_SECONDS:
+            expected[asset] = prev["ts"]
+        if prev.get("close"):
+            try:
+                last_price[asset] = float(prev["close"])
+            except (TypeError, ValueError):
+                pass
+
     if assets:
         for asset in assets:
-            try:
-                prev = db.last_candle(asset)
-            except Exception:
-                prev = None
-            if prev and prev.get("close"):
-                try:
-                    last_price[asset] = float(prev["close"])
-                except (TypeError, ValueError):
-                    pass
+            _seed_asset(asset)
+    # Fix 88: assets the collector subscribes mid-run (the shared
+    # set below) join the poll loop's view — `seen` tracks which
+    # assets are already seeded, and each poll seeds the new ones.
+    seen = set(assets)
     filter_log_at = 0.0  # monotonic time of the last filter-drop log
     # Disconnect detector (the owner, 2026-11-28): per-asset
     # candle-flow transitions. `stopped` is {asset: "HH:MM"} for
@@ -676,6 +688,19 @@ async def _poll_loop(db, session, sleep, assets=(), never_cool=None):
         if not await session.is_connected():
             logger.warning("live stream: connection lost")
             return
+        # Fix 88: newly subscribed assets (the collector's refresh
+        # adds them to the shared set) join the poll loop's view —
+        # seed their never-ticked/tick-filter state and count them
+        # in the diagnostics from this poll on.
+        n_assets = len(assets)
+        new_assets = [a for a in assets if a not in seen]
+        if new_assets:
+            seen.update(new_assets)
+            for asset in new_assets:
+                _seed_asset(asset)
+            logger.info("live stream: %d new asset(s) joined the poll "
+                        "loop (%s)", len(new_assets),
+                        ", ".join(sorted(new_assets)))
         # Fix 85: if the server rejected this session's SSID
         # (authorization/reject → auth_status FAILED), reconnect at
         # once — do not wait for the 3-min stale window to fire.
@@ -992,9 +1017,15 @@ async def live_stream_loop(db=None, session_factory=None, sleep=None):
     of the loop — disconnects back off and reconnect, a 429 rests
     10 minutes, and every other error is logged and retried. The
     2-hourly batch collector keeps filling any gap meanwhile.
+
+    Fix 88: the default session_factory is get_shared_session —
+    the ONE process-wide session the collector loop also uses.
+    connect() prefers the live session (no new login while it is
+    alive) and the shared session is never closed here, so a
+    reconnect reuses the same login.
     """
     db = db or candles_db.get_candle_db()
-    session_factory = session_factory or SharedQuotexSession
+    session_factory = session_factory or get_shared_session
     sleep = sleep or asyncio.sleep
     backoff = _RECONNECT_BACKOFF_SECONDS
     # Consecutive login-blocked (403) failures — the 403 cooldown
@@ -1019,6 +1050,14 @@ async def live_stream_loop(db=None, session_factory=None, sleep=None):
             assets = _pick_stream_assets(assets, config.LIVE_STREAM_TEST_ASSET)
             logger.info("live stream: subscribed to %d assets", len(assets))
             await session.start_asset_streams(assets, config.LIVE_STREAM_PERIOD)
+            # Fix 88: record the subscriptions in the shared set —
+            # the collector's refresh adds new assets to it, and
+            # the poll loop reads the same set, so a new asset
+            # joins the poll loop mid-run without a reconnect.
+            register_stream_assets(assets)
+            # The poll loop reads the LIVE set (not a snapshot), so
+            # the collector's mid-run subscribes are visible to it.
+            assets = stream_subscriptions()
             # PERMANENT delay fix (the owner, 2026-11-27): the tail-fill
             # used to run BEFORE the poll loop, so a slow tail-fill
             # (timed-out history fetches) froze the stream for ~10 min

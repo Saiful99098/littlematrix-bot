@@ -6,10 +6,12 @@
   -> webhook mode: Telegram calls <WEBHOOK_URL>/webhook, the bot
   listens on 0.0.0.0:$PORT (Render gives PORT, default 10000).
   Needs python-telegram-bot[webhooks] (tornado) — see requirements.txt.
-- In db mode (DATA_MODE=db + COLLECTOR_ENABLED=true) a background
-  collector starts after the bot is built (post_init): it backfills
-  the last 5 days of candles, then collects every 2 hours.
-  No real token/secret is in this repo — only placeholders.
+- In db mode (DATA_MODE=db + COLLECTOR_ENABLED=true) Auto Live Signal
+  starts after the bot is built (post_init): it reads the candle DB
+  and sends Telegram signals. Fix 88 (2026-12-05): the candle
+  collector and the live stream run as a separate Collector Worker
+  service (collector_main.py) — this process NEVER logs in to
+  Quotex. No real token/secret is in this repo — only placeholders.
 """
 from __future__ import annotations
 
@@ -19,7 +21,7 @@ import os
 import sys
 import time
 
-from bot import collector, config
+from bot import config
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -96,15 +98,15 @@ def _restart_task(app, key, start_fn, label):
 def _background_task_done(task, app, key, start_fn, label):
     """A background task ended: log it loudly and restart it.
 
-    The collector and the live stream are forever-loops that never
-    raise by design — but if one ever does die (a bug, a bad
-    deploy), the bot would keep answering Telegram while silently
-    collecting nothing, and only the next deploy would revive it
-    (the owner, 2026-11-27: candles stopped at 12:13 while the
-    market stayed open). So a dead task restarts itself after a
-    minute. A restart budget (5 deaths in 10 minutes) stops a
-    tight crash loop: after that the task stays dead and the log
-    says the bot needs a restart from Render.
+    The background tasks are forever-loops that never raise by
+    design — but if one ever does die (a bug, a bad deploy), the
+    bot would keep answering Telegram while silently doing
+    nothing, and only the next deploy would revive it (the owner,
+    2026-11-27: candles stopped at 12:13 while the market stayed
+    open). So a dead task restarts itself after a minute. A
+    restart budget (5 deaths in 10 minutes) stops a tight crash
+    loop: after that the task stays dead and the log says the bot
+    needs a restart from Render.
     """
     try:
         task.result()
@@ -132,9 +134,15 @@ def _background_task_done(task, app, key, start_fn, label):
 
 async def post_init(app):
     """Runs after the Application is built, before polling/webhook
-    starts. Starts the background candle collector (db mode only).
-    The collector is a background asyncio task — it never blocks
-    the bot from answering Telegram."""
+    starts.
+
+    Fix 88 (2026-12-05) — the bot split: this process is 100%
+    DB-only. The candle collector and the live stream run as a
+    separate Collector Worker service (see collector_main.py), so
+    NO collector_loop / live_stream_loop is started here and this
+    process NEVER logs in to Quotex. The only background task is
+    Auto Live Signal, which reads the candle DB and sends
+    Telegram signals — it stays in the main bot."""
     # Menu button beside the message field (the owner, 2026-11-28,
     # BELL BOT style): registering /start makes Telegram show the
     # Menu button, and tapping it runs /start and opens the main
@@ -145,23 +153,6 @@ async def post_init(app):
         await app.bot.set_my_commands([BotCommand("start", "Main menu")])
     except Exception:
         logger.warning("could not set bot commands", exc_info=True)
-    if config.collector_active():
-        logger.info("collector enabled (DATA_MODE=db) — starting background task")
-        _restart_task(app, "collector_task",
-                      lambda: collector.collector_loop(bot=app.bot), "collector")
-    else:
-        logger.info("collector not active (DATA_MODE=%s, COLLECTOR_ENABLED=%s)",
-                    config.DATA_MODE, config.COLLECTOR_ENABLED)
-    if config.live_stream_active():
-        from bot import live_stream
-        logger.info("live stream enabled — starting background task")
-        _restart_task(app, "live_stream_task",
-                      live_stream.live_stream_loop, "live stream")
-    else:
-        logger.info("live stream not active (DATA_MODE=%s, COLLECTOR_ENABLED=%s, "
-                    "LIVE_STREAM_ENABLED=%s)",
-                    config.DATA_MODE, config.COLLECTOR_ENABLED,
-                    config.LIVE_STREAM_ENABLED)
     if config.collector_active():
         # Live Auto Signal (the owner, 2026-11-28): watches each ON
         # subscriber's market and sends a signal only when the

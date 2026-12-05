@@ -443,17 +443,22 @@ def test_collector_429_stops_run():
 
 
 def test_post_init_starts_collector_only_when_active():
+    # Fix 88 (2026-12-05) — the bot split: post_init NEVER starts
+    # collector_loop or live_stream_loop (they live in the Collector
+    # Worker, collector_main.py). The only background task is Auto
+    # Live Signal, started when the collector is active (db mode).
     import main as main_mod
+    from bot import auto_live
 
     calls = []
 
-    async def fake_loop(*args, **kwargs):
+    async def fake_auto_live(*args, **kwargs):
         calls.append(True)
 
-    real_loop = collector.collector_loop
+    real_auto_live = auto_live.auto_live_loop
     real_mode, real_flag = config.DATA_MODE, config.COLLECTOR_ENABLED
     try:
-        collector.collector_loop = fake_loop
+        auto_live.auto_live_loop = fake_auto_live
         config.DATA_MODE = "db"
         config.COLLECTOR_ENABLED = True
 
@@ -464,12 +469,16 @@ def test_post_init_starts_collector_only_when_active():
         async def run():
             await main_mod.post_init(FakeApp())
             await asyncio.sleep(0)  # let the created task run
-            task = FakeApp.bot_data.get("collector_task")
-            assert task is not None, "no collector task in bot_data"
-            await task  # fake_loop returns at once
+            task = FakeApp.bot_data.get("auto_live_task")
+            assert task is not None, "no auto_live task in bot_data"
+            await task  # fake_auto_live returns at once
 
         asyncio.run(run())
-        assert calls, "collector_loop was not started in db mode"
+        assert calls, "auto_live_loop was not started in db mode"
+        assert "collector_task" not in FakeApp.bot_data, \
+            "collector_task must never start in the main bot (Fix 88)"
+        assert "live_stream_task" not in FakeApp.bot_data, \
+            "live_stream_task must never start in the main bot (Fix 88)"
         # Inactive mode: no task is created.
         config.DATA_MODE = "live"
         config.COLLECTOR_ENABLED = False
@@ -484,10 +493,12 @@ def test_post_init_starts_collector_only_when_active():
 
         asyncio.run(run2())
         assert "collector_task" not in FakeApp2.bot_data
+        assert "live_stream_task" not in FakeApp2.bot_data
+        assert "auto_live_task" not in FakeApp2.bot_data
     finally:
-        collector.collector_loop = real_loop
+        auto_live.auto_live_loop = real_auto_live
         config.DATA_MODE, config.COLLECTOR_ENABLED = real_mode, real_flag
-    print("PASS g) post_init starts the collector only in db mode")
+    print("PASS g) post_init starts only auto_live (Fix 88: no collector/stream in main bot)")
 
 
 def test_handlers_db_end_to_end():

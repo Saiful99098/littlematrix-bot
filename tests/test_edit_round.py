@@ -7,6 +7,7 @@ Run: python tests/test_edit_round.py
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import tempfile
 from datetime import datetime, timedelta
@@ -28,7 +29,6 @@ from bot.signal_engine import (cross_asset_filter,  # noqa: E402
                                generate_futures_signals,
                                generate_prev_minute_signals)
 from bot.premium_emoji import pe  # noqa: E402
-from bot.quotex_client import QuotexRateLimited  # noqa: E402
 
 
 def _mk_candle(date, hhmm, direction):
@@ -687,44 +687,6 @@ def _seed_day_with_hole(db, asset, date_str, hole_start_min, hole_end_min,
     return db.insert_candles(asset, rows, on_conflict="nothing")
 
 
-class FakeGapSession:
-    """Fake Quotex session for the gap-fill job: deterministic
-    1-min candles (the same minute always gets the same candle, like
-    the real server), so the job can be tested offline."""
-
-    def __init__(self, now=None, raise_429=False):
-        self.now = now or datetime.now(DHAKA)
-        self.raise_429 = raise_429
-        self.connects = 0
-        self.connected = False
-
-    async def connect(self):
-        self.connects += 1
-        self.connected = True
-        return True
-
-    async def fetch_asset_span(self, asset, seconds_back):
-        if self.raise_429:
-            raise QuotexRateLimited("Quotex temporarily blocked us (429).")
-        now = self.now
-        start = now - timedelta(seconds=int(seconds_back))
-        out = []
-        t = start.replace(second=0, microsecond=0)
-        while t <= now:
-            base = 1.08
-            i = int(t.timestamp()) // 60
-            o = base + (i % 10) * 0.001
-            c = o + 0.001 if i % 2 == 0 else o - 0.001
-            out.append({"time": int(t.timestamp()), "open": o,
-                        "high": max(o, c) + 0.001, "low": min(o, c) - 0.001,
-                        "close": c})
-            t += timedelta(minutes=1)
-        return out
-
-    async def close(self):
-        self.connected = False
-
-
 def test_admin_fill_gaps_job():
     # a) The dashboard keyboard carries the Fill Gaps button.
     stats = {"total": 5, "premium": 1, "free": 4, "online": 2}
@@ -734,72 +696,70 @@ def test_admin_fill_gaps_job():
     assert "admin_fill_gaps" in callbacks, callbacks
     assert any(b.text == "Fill Gaps" for row in kb.inline_keyboard
                for b in row), callbacks
-    # b) The job fills a real hole and reports the counts.
+    # b) The job writes a pending request flag for the Collector
+    # Worker (Fix 88) instead of filling itself: the hole stays
+    # in the DB (the worker fills it), no Quotex session is ever
+    # created, and the owner is told the fill was requested.
     db, tmp = _tmp_db()
     date = "2026-11-27"
     now = datetime(2026, 11, 27, 19, 30, tzinfo=DHAKA)
     _seed_day_with_hole(db, "USDPHP_otc", date, 161, 513)
     assert db.count_candles("USDPHP_otc", date) == 1088
-    session = FakeGapSession(now=now)
-    bot = RecordingBot()
-    result = asyncio.run(handlers._gap_fill_job(
-        bot, 999, db=db, session_factory=lambda: session, now=now))
-    assert result == (1, 1, 352), result
-    assert db.count_candles("USDPHP_otc", date) == 1440
-    assert session.connects == 1, session.connects
-    assert any("Gap-fill started" in (t or "") for _, t in bot.sends), bot.sends
-    assert any("1 asset(s), 1 gap(s), 352 new candles" in (t or "")
-               for _, _, t in bot.edits), bot.edits
+
+    def _no_session(*args, **kwargs):
+        raise AssertionError("main bot must not create a session")
+
+    old_session = handlers.collector.SharedQuotexSession
+    handlers.collector.SharedQuotexSession = _no_session
+    try:
+        bot = RecordingBot()
+        result = asyncio.run(handlers._gap_fill_job(
+            bot, 999, db=db, user_id=999, now=now))
+    finally:
+        handlers.collector.SharedQuotexSession = old_session
+    assert isinstance(result, dict), result
+    assert db.count_candles("USDPHP_otc", date) == 1088  # not filled here
+    flag = json.loads(db.get_state("gapfill_request"))
+    assert flag["status"] == "pending", flag
+    assert flag["date"] == date, flag
+    assert flag["assets"] == ["USDPHP_otc"], flag
+    assert flag["requested_by"] == 999, flag
+    assert any("Gap-fill requested" in (t or "") for _, _, t in bot.edits), \
+        bot.edits
     # The result message carries a Back button (the owner, 2026-11-27)
     # — tapping it turns the message back into the main menu.
     assert bot.edit_markups[-1] is not None, bot.edit_markups
     assert [b.callback_data
             for row in bot.edit_markups[-1].inline_keyboard
             for b in row] == ["menu_main"], bot.edit_markups[-1].inline_keyboard
-    # c) No gaps -> no Quotex login at all.
+    # c) No gaps -> no flag is written, and no Quotex login at all.
     db2, tmp2 = _tmp_db()
     _seed_day_with_hole(db2, "EURUSD_otc", date, 1440, 1440)  # full day
-    session2 = FakeGapSession(now=now)
     bot2 = RecordingBot()
     result2 = asyncio.run(handlers._gap_fill_job(
-        bot2, 999, db=db2, session_factory=lambda: session2, now=now))
-    assert result2 == (0, 0, 0), result2
-    assert session2.connects == 0, session2.connects
+        bot2, 999, db=db2, user_id=999, now=now))
+    assert result2 is None, result2
+    assert db2.get_state("gapfill_request") is None
     assert any("no gaps found" in (t or "") for _, _, t in bot2.edits), bot2.edits
     # The "no gaps" result carries the Back button too.
     assert bot2.edit_markups[-1] is not None, bot2.edit_markups
     assert [b.callback_data
             for row in bot2.edit_markups[-1].inline_keyboard
             for b in row] == ["menu_main"], bot2.edit_markups[-1].inline_keyboard
-    # d) A 429 on the first pass waits and retries once.
+    # d) Explicit assets are written into the flag as given (the
+    # scan is skipped) — even when the DB has no gaps for them.
     db3, tmp3 = _tmp_db()
-    _seed_day_with_hole(db3, "USDPHP_otc", date, 161, 513)
-    session3 = FakeGapSession(now=now, raise_429=True)
+    _seed_day_with_hole(db3, "USDPHP_otc", date, 1440, 1440)  # full day
     bot3 = RecordingBot()
-    sleeps = []
-
-    async def no_sleep(seconds):
-        sleeps.append(seconds)
-
-    async def scenario429():
-        calls = {"n": 0}
-
-        def factory():
-            calls["n"] += 1
-            if calls["n"] == 1:
-                return session3
-            return FakeGapSession(now=now)
-
-        return await handlers._gap_fill_job(
-            bot3, 999, db=db3, session_factory=factory, sleep=no_sleep,
-            now=now)
-
-    result3 = asyncio.run(scenario429())
-    assert result3 == (1, 1, 352), result3
-    assert sleeps == [config.COLLECTOR_429_RETRY_MINUTES * 60], sleeps
-    assert db3.count_candles("USDPHP_otc", date) == 1440
-    print("PASS 10a) admin Fill Gaps job fills the hole, skips login "
-          "when complete, retries once on 429")
+    result3 = asyncio.run(handlers._gap_fill_job(
+        bot3, 999, db=db3, user_id=999, date_str=date,
+        assets=["USDPHP_otc", "EURUSD_otc"]))
+    assert isinstance(result3, dict), result3
+    flag3 = json.loads(db3.get_state("gapfill_request"))
+    assert flag3["assets"] == ["USDPHP_otc", "EURUSD_otc"], flag3
+    assert flag3["date"] == date, flag3
+    print("PASS 10a) admin Fill Gaps job writes a request flag, "
+          "skips the flag when complete, honours explicit assets")
 
 
 def test_admin_fill_gaps_button_wiring():

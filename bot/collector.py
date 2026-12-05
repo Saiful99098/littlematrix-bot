@@ -411,6 +411,13 @@ class SharedQuotexSession:
         self.connected = False
         self.last_login = None
         self.last_error = ""
+        # Fix 88: True when this is the process-wide shared session
+        # (get_shared_session()). A shared session is NEVER closed
+        # during normal operation — close() is a no-op for it unless
+        # force=True (process shutdown) — so the stream, the
+        # 30-min collector, the backfill, gap-fill and Catch-Up all
+        # stay logged in on the one session.
+        self.shared = False
         # Fix 85: the SSID store (DB + file) and the Quotex client
         # factory — injectable so tests can use fakes; the
         # production defaults preserve today's behaviour.
@@ -506,6 +513,28 @@ class SharedQuotexSession:
                         "connect (no login attempted)")
             raise quotex_client.QuotexLoginThrottled(
                 "login throttled — retry later")
+        # Fix 88 (Scope A): PREFER THE LIVE SESSION. When this
+        # session already has a connected client whose auth has not
+        # failed, return at once — no new client is built and no
+        # login (HTTP or WS-only) is attempted. The stream, the
+        # 30-min collector, the backfill, gap-fill and Catch-Up all
+        # call connect() on the one shared session, so without this
+        # every job would log in again. The socket itself is
+        # verified (is_connected): a dead socket falls through to
+        # the rebuild below, and a dead SSID (auth FAILED) also
+        # falls through to the Fix 85 wipe + one full login.
+        if self.client is not None and self.connected \
+                and not self.auth_failed():
+            try:
+                if await self.is_connected():
+                    logger.info("collector: reusing live Quotex "
+                                "session (no new login)")
+                    return True
+            except Exception:
+                pass
+            # The client object exists but its socket is dead — drop
+            # it before rebuilding, so no dead WS lingers.
+            await self._close_client_quietly()
         # QUOTEX_PROXY (if set) routes the HTTP login through the proxy
         # — this is what avoids the 403 on Render's datacenter IP.
         # QUOTEX_HOST (if set) overrides the broker host. Neither value
@@ -759,7 +788,19 @@ class SharedQuotexSession:
         except Exception:
             return {}
 
-    async def close(self):
+    async def close(self, force=False):
+        """Close the client.
+
+        Fix 88: a shared session is NEVER closed during normal
+        operation — close() is a no-op for it (the acceptance
+        criteria: nobody logs out while the session is alive).
+        Pass force=True only at process shutdown (collector_main).
+        A non-shared session closes exactly as before.
+        """
+        if self.shared and not force:
+            logger.info("collector: shared session close skipped "
+                        "(Fix 88 — session stays logged in)")
+            return
         self.connected = False
         if self.client is not None:
             try:
@@ -767,6 +808,97 @@ class SharedQuotexSession:
             except Exception:
                 pass
             self.client = None
+
+
+# ---------------------------------------------------------------------------
+# Fix 88 (Scope A) — ONE shared Quotex session per process
+# ---------------------------------------------------------------------------
+# The collector loop, the live stream, the backfill, gap-fill and
+# Catch-Up used to build a FRESH SharedQuotexSession (and log in)
+# per job. After the split they all share ONE instance: the stream
+# holds the WebSocket open, and every other job reuses it through
+# connect()'s prefer-live check above. One login with one SSID,
+# nobody logs out while the session is alive.
+_SHARED_SESSION = None
+
+
+def get_shared_session():
+    """The process-wide shared Quotex session (Fix 88).
+
+    Returns the SAME SharedQuotexSession on every call; the first
+    call creates it (marked shared, so close() is a no-op during
+    normal operation). Used as the default session_factory by
+    collector_loop and live_stream_loop, and by the DB-flag jobs
+    below. No login happens here — the first connect() does it.
+    """
+    global _SHARED_SESSION
+    if _SHARED_SESSION is None:
+        _SHARED_SESSION = SharedQuotexSession()
+        _SHARED_SESSION.shared = True
+    return _SHARED_SESSION
+
+
+def reset_shared_session():
+    """Tests only: drop the process-wide shared session."""
+    global _SHARED_SESSION
+    _SHARED_SESSION = None
+
+
+# Fix 88 — asset-list refresh: the live stream's current
+# subscriptions, shared with the collector. The collector's
+# _one_run fetches a fresh open-asset list every 30 minutes; any
+# asset in it that the stream is not subscribed to yet is
+# subscribed on the shared session and added here, and the
+# stream's poll loop reads this same set — so a new Quotex asset
+# starts streaming mid-run, without a reconnect. Assets are
+# NEVER removed: a stopped asset stays subscribed (when its
+# market reopens, ticks resume on the same connection).
+_STREAM_ASSETS = set()
+
+
+def register_stream_assets(assets):
+    """Record assets the live stream subscribed to (Fix 88)."""
+    _STREAM_ASSETS.update(assets or [])
+
+
+def stream_subscriptions():
+    """The LIVE set of stream-subscribed assets (Fix 88).
+
+    Returns the actual set object, not a copy: the collector's
+    refresh adds to it and the stream's poll loop reads it, so
+    both sides always see the same subscriptions.
+    """
+    return _STREAM_ASSETS
+
+
+def get_stream_assets():
+    """A snapshot copy of the stream's subscribed assets."""
+    return set(_STREAM_ASSETS)
+
+
+async def refresh_stream_subscriptions(session, fresh_assets):
+    """Subscribe the live stream to any NEW asset in `fresh_assets`.
+
+    Compares the collector's fresh open-asset list against the
+    stream's current subscriptions and subscribes only the
+    difference, on the shared session (the same subscribe/follow
+    calls start_asset_streams uses). No-op when there is nothing
+    new. Never raises — a failed refresh must never break the
+    collector run. Returns the list of newly subscribed assets.
+    """
+    try:
+        fresh = [a for a in (fresh_assets or [])
+                 if a not in _STREAM_ASSETS]
+        if not fresh:
+            return []
+        await session.start_asset_streams(fresh)
+        _STREAM_ASSETS.update(fresh)
+        logger.info("collector: stream subscribed to %d new asset(s): %s",
+                    len(fresh), ", ".join(sorted(fresh)))
+        return fresh
+    except Exception as exc:  # noqa: BLE001 - refresh must not break a run
+        logger.warning("collector: stream asset refresh failed: %s", exc)
+        return []
 
 
 # ---------------------------------------------------------------------------
@@ -1271,12 +1403,16 @@ async def run_backfill(db, session, days=None, now=None):
     return done, total
 
 
-async def run_incremental(db, session, now=None):
+async def run_incremental(db, session, now=None, on_assets=None):
     """Collect the last interval (+10 min overlap) for all open assets.
 
     Each batch of 3 assets is fetched and stored immediately, so a
     restart keeps what was already collected.
-    Returns (assets_done, candles_inserted). Raises QuotexRateLimited.
+    `on_assets` (Fix 88): optional async callable receiving the
+    fresh open-asset list — the collector loop passes the stream
+    refresh, so a new Quotex asset is subscribed to the live
+    stream on the shared session. Returns (assets_done,
+    candles_inserted). Raises QuotexRateLimited.
     """
     now = now or dhaka_now()
     start, end = recent_window_utc(now)
@@ -1306,6 +1442,15 @@ async def run_incremental(db, session, now=None):
                         now.strftime("%A"), len(real),
                         ", ".join(sorted(real)[:10]))
             assets = [a for a in assets if is_otc_asset(a)]
+    if on_assets is not None:
+        # Fix 88: the fresh list goes to the stream refresh (the
+        # collector loop passes refresh_stream_subscriptions) — a
+        # new Quotex asset is subscribed to the live stream on the
+        # shared session. A failing refresh never breaks this run.
+        try:
+            await on_assets(assets)
+        except Exception as exc:  # noqa: BLE001 - refresh must not break a run
+            logger.warning("collector: on_assets hook failed: %s", exc)
     logger.info("collector: %d-minutely run starting — %d assets, window %s..%s Dhaka",
                 mins, len(assets),
                 start.astimezone(DHAKA).strftime("%H:%M"),
@@ -1649,7 +1794,8 @@ async def _catch_up_job_with_429_retry(job, sleep, retry_wait, role):
 
 
 async def run_catch_up(db, session_factory=None, now=None, sleep=None,
-                       max_passes=None, threshold_minutes=None):
+                       max_passes=None, threshold_minutes=None,
+                       close_sessions=True):
     """3-session catch-up mode (Fix 56) — see the section header.
 
     Only runs when today's OTC gaps exceed `threshold_minutes`
@@ -1662,6 +1808,13 @@ async def run_catch_up(db, session_factory=None, now=None, sleep=None,
     result dict with started / needed / complete / passes /
     candles_inserted / sessions_created / sessions_connected /
     sessions_closed / mode ("normal") / session_failures.
+
+    Fix 88: when the Collector Worker runs a catch-up from a
+    DB flag, it passes close_sessions=False with a factory that
+    returns the ONE shared session — the three "sessions" are
+    then the same shared instance, and closing it would log out
+    the stream and the collector. With close_sessions=False no
+    session is closed here (and sessions_closed reports 0).
     """
     global _CATCH_UP_RUNNING
     session_factory = session_factory or SharedQuotexSession
@@ -1720,6 +1873,19 @@ async def run_catch_up(db, session_factory=None, now=None, sleep=None,
     total_inserted = 0
     passes = 0
     verify = _catch_up_verify(db, now)
+
+    async def _maybe_close(sess):
+        """Close one catch-up session — skipped when the shared
+        session is in use (Fix 88, close_sessions=False): closing
+        it would log out the stream and the collector. Never
+        raises."""
+        if not close_sessions:
+            return
+        try:
+            await sess.close()
+        except Exception:
+            pass
+
     try:
         logger.info("collector: catch-up starting — %d missing minutes "
                     "today, 3 dedicated sessions (live / backfill / "
@@ -1739,20 +1905,14 @@ async def run_catch_up(db, session_factory=None, now=None, sleep=None,
                 logger.warning("collector: catch-up %s session hit 429 "
                                "on login — skipping this collector", role)
                 failures[role] = f"429 on login: {exc}"
-                try:
-                    await session.close()
-                except Exception:
-                    pass
+                await _maybe_close(session)
                 continue
             except Exception as exc:
                 logger.warning("collector: catch-up %s session login "
                                "failed: %s — skipping this collector",
                                role, exc)
                 failures[role] = str(exc)
-                try:
-                    await session.close()
-                except Exception:
-                    pass
+                await _maybe_close(session)
                 continue
             session._catch_up_role = role  # tag for logs/tests
             sessions[role] = session
@@ -1824,12 +1984,10 @@ async def run_catch_up(db, session_factory=None, now=None, sleep=None,
                     # This session is dead for the rest of the
                     # catch-up — close it so the next pass does not
                     # reuse it; its work is left for the separate
-                    # backfill collector (Fix 58).
+                    # backfill collector (Fix 58). Skipped when the
+                    # shared session is in use (Fix 88).
                     failures[role] = status
-                    try:
-                        await sessions[role].close()
-                    except Exception:
-                        pass
+                    await _maybe_close(sessions[role])
                     del sessions[role]
                     logger.warning("collector: catch-up %s session stopped "
                                    "(%s) — its work is left for the "
@@ -1843,8 +2001,13 @@ async def run_catch_up(db, session_factory=None, now=None, sleep=None,
             if verify["complete"]:
                 break
         # --- revert to 1 session (normal mode) ---
+        # Fix 88: skipped entirely when the shared session is in
+        # use (close_sessions=False) — the shared session stays
+        # logged in for the stream and the collector.
         closed = 0
         for role, session in list(sessions.items()):
+            if not close_sessions:
+                break
             try:
                 await session.close()
                 closed += 1
@@ -1879,6 +2042,215 @@ async def run_catch_up(db, session_factory=None, now=None, sleep=None,
 
 
 # ---------------------------------------------------------------------------
+# Fix 88 — cross-service request flags (Part 2 -> Part 1)
+# ---------------------------------------------------------------------------
+# After the split the main bot (Part 2) NEVER logs in to Quotex —
+# its admin dashboard (Fill Gaps, Catch-Up Mode) writes a request
+# flag into collector_state instead, and this collector service
+# picks the flag up and runs the job on its ONE shared session.
+# The flag format is written by bot/handlers.py and read here;
+# the keys and field names MUST match exactly:
+#   "gapfill_request": {"request_id", "date", "assets" (list or
+#       null), "requested_at", "requested_by", "status"}
+#   "catchup_request": {"request_id", "requested_at",
+#       "requested_by", "status"}
+# When status == "pending" the job runs on the shared session and
+# the flag is written back with status "done", "finished_at" and
+# a short human "result" summary. The flag is left in place (never
+# deleted). A "done" request_id is never run again; a new request
+# overwrites with a new request_id + status "pending".
+_GAPFILL_REQUEST_KEY = "gapfill_request"
+_CATCHUP_REQUEST_KEY = "catchup_request"
+_FLAG_POLL_SECONDS = 60
+# request_ids currently being processed (in this process) — a
+# second poll pass never starts the same request twice.
+_FLAG_PROCESSING = set()
+# The flag-poll background task, started once by collector_loop.
+_FLAG_POLL_TASK = None
+
+
+def _parse_request_flag(raw):
+    """A stored flag value -> dict, or None when it is missing,
+    not JSON, or not a request dict. Never raises."""
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(data, dict) or not data.get("request_id"):
+        return None
+    return data
+
+
+def _write_request_done(db, key, req, result):
+    """Write a processed flag back as status "done" with
+    finished_at + result summary. Keeps every other field
+    (request_id, date, assets, requested_at, requested_by).
+    Never raises."""
+    try:
+        done = dict(req)
+        done["status"] = "done"
+        done["finished_at"] = dhaka_now().strftime("%Y-%m-%d %H:%M:%S")
+        done["result"] = result
+        _safe_set_state(db, key, json.dumps(done))
+    except Exception as exc:  # noqa: BLE001 - bookkeeping must not kill the loop
+        logger.warning("collector: could not mark %s done: %s", key, exc)
+
+
+async def _run_gapfill_request(db, session_factory, req):
+    """Run one pending gapfill_request on the shared session.
+
+    Returns the short human result summary, which is also written
+    into the flag. Never raises."""
+    request_id = req.get("request_id")
+    date = req.get("date")
+    assets = req.get("assets")
+    session = session_factory()
+    try:
+        await session.connect()
+    except Exception as exc:
+        result = f"failed: could not connect ({exc})"
+        logger.warning("collector: gap-fill request %s — %s",
+                       request_id, result)
+        _write_request_done(db, _GAPFILL_REQUEST_KEY, req, result)
+        return result
+    try:
+        assets_filled, gaps_filled, candles = await fill_gaps(
+            db, session, date_str=date, assets=assets)
+        result = (f"filled {candles} candles for {assets_filled} "
+                  f"asset(s) ({gaps_filled} gap(s))")
+    except quotex_client.QuotexRateLimited:
+        result = "failed: Quotex rate limited (429)"
+    except Exception as exc:  # noqa: BLE001 - the flag still gets its "done"
+        result = f"failed: {exc}"
+    finally:
+        # Fix 88: the shared session stays logged in — only a
+        # throwaway (non-shared) session is closed here.
+        if not getattr(session, "shared", False):
+            try:
+                await session.close()
+            except Exception:
+                pass
+    logger.info("collector: gap-fill request %s — %s", request_id, result)
+    _write_request_done(db, _GAPFILL_REQUEST_KEY, req, result)
+    return result
+
+
+def _catch_up_result_summary(result):
+    """Short human summary of a run_catch_up() result dict."""
+    if not isinstance(result, dict):
+        return f"failed: unexpected result {result!r}"
+    if not result.get("started"):
+        reason = result.get("reason") or "not started"
+        if "no significant gaps" in reason:
+            return (f"no significant gaps "
+                    f"({result.get('missing_minutes_before')} missing "
+                    f"minutes)")
+        return f"not run: {reason}"
+    return (f"catch-up {'complete' if result.get('complete') else 'incomplete'}: "
+            f"{result.get('passes', 0)} pass(es), "
+            f"{result.get('candles_inserted', 0)} new candles "
+            f"({result.get('reason') or ''})")
+
+
+async def _run_catchup_request(db, session_factory, req):
+    """Run one pending catchup_request on the shared session.
+
+    run_catch_up is called with close_sessions=False and a
+    factory returning the same shared session, so its three
+    "sessions" are the one shared instance and none of them is
+    closed. Returns the short human result summary, which is
+    also written into the flag. Never raises."""
+    request_id = req.get("request_id")
+    session = session_factory()
+    try:
+        result_dict = await run_catch_up(
+            db, session_factory=lambda: session, close_sessions=False)
+        result = _catch_up_result_summary(result_dict)
+    except Exception as exc:  # noqa: BLE001 - the flag still gets its "done"
+        result = f"failed: {exc}"
+    logger.info("collector: catch-up request %s — %s", request_id, result)
+    _write_request_done(db, _CATCHUP_REQUEST_KEY, req, result)
+    return result
+
+
+async def _process_request_flags(db, session_factory):
+    """One poll pass over the two cross-service request flags.
+
+    Picks up any flag with status "pending" (and a request_id not
+    already being processed), runs its job on the shared session,
+    and writes the flag back as "done" with a result summary.
+    A "done" flag is never re-run. Never raises. Returns the list
+    of request_ids processed in this pass."""
+    processed = []
+    for key, runner in ((_GAPFILL_REQUEST_KEY, _run_gapfill_request),
+                        (_CATCHUP_REQUEST_KEY, _run_catchup_request)):
+        try:
+            raw = db.get_state(key)
+        except Exception as exc:  # noqa: BLE001 - a failed read skips the flag
+            logger.warning("collector: could not read %s: %s", key, exc)
+            continue
+        req = _parse_request_flag(raw)
+        if not req or req.get("status") != "pending":
+            continue
+        request_id = req.get("request_id")
+        if request_id in _FLAG_PROCESSING:
+            continue
+        _FLAG_PROCESSING.add(request_id)
+        try:
+            await runner(db, session_factory, req)
+            processed.append(request_id)
+        except Exception as exc:  # noqa: BLE001 - one bad flag never stops the other
+            logger.warning("collector: %s %s failed: %s",
+                           key, request_id, exc)
+        finally:
+            _FLAG_PROCESSING.discard(request_id)
+    return processed
+
+
+async def _request_flag_poll_loop(db, session_factory, sleep=None):
+    """Poll the two request flags forever (Fix 88).
+
+    One cheap DB read per flag per pass, at least once a minute;
+    a pending flag's job runs on the shared session. The loop
+    never raises out of itself (a failed pass is logged and the
+    next minute is tried) — except the injected sleep's stop
+    signal (tests) and cancellation on shutdown, which propagate
+    so the task can end. `sleep` defaults to real asyncio.sleep:
+    the collector loop's own (test-injected) sleep must NOT be
+    shared here, or the poll would consume the loop's sleep
+    budget and pollute its assertions.
+    """
+    sleep = sleep or asyncio.sleep
+    logger.info("collector: request-flag poll started "
+                "(gapfill_request / catchup_request, every %ds)",
+                _FLAG_POLL_SECONDS)
+    while True:
+        try:
+            await _process_request_flags(db, session_factory)
+        except Exception as exc:  # noqa: BLE001 - the poller must not die
+            logger.warning("collector: request-flag check failed: %s", exc)
+        await sleep(_FLAG_POLL_SECONDS)
+
+
+def _ensure_flag_poll_task(db, session_factory):
+    """Start the request-flag poll task once (Fix 88).
+
+    collector_loop calls this at startup; a restart of the loop
+    does not start a second poller while the first is still
+    alive. The poller runs on the same event loop as the
+    collector, so it shares the process — and the shared session.
+    """
+    global _FLAG_POLL_TASK
+    if _FLAG_POLL_TASK is not None and not _FLAG_POLL_TASK.done():
+        return _FLAG_POLL_TASK
+    _FLAG_POLL_TASK = asyncio.create_task(
+        _request_flag_poll_loop(db, session_factory))
+    return _FLAG_POLL_TASK
+
+
+# ---------------------------------------------------------------------------
 # Background loop (started from main.py post_init)
 # ---------------------------------------------------------------------------
 async def collector_loop(db=None, session_factory=None, sleep=None, bot=None):
@@ -1905,13 +2277,14 @@ async def collector_loop(db=None, session_factory=None, sleep=None, bot=None):
     separate worker.
 
     session_factory: callable returning a SharedQuotexSession
-    (tests inject a fake one). sleep: awaitable seconds (tests inject
-    a fast one). bot: telegram Bot for Auto Signal sends (None = off).
-    Never raises out of the loop — errors are logged
-    and the next cycle is tried.
+    (tests inject a fake one; the default is get_shared_session —
+    Fix 88, the ONE process-wide session). sleep: awaitable seconds
+    (tests inject a fast one). bot: telegram Bot for Auto Signal
+    sends (None = off). Never raises out of the loop — errors are
+    logged and the next cycle is tried.
     """
     db = db or candles_db.get_candle_db()
-    session_factory = session_factory or SharedQuotexSession
+    session_factory = session_factory or get_shared_session
     sleep = sleep or asyncio.sleep
     interval = config.COLLECTOR_INTERVAL_SECONDS
     retry_wait = config.COLLECTOR_429_RETRY_MINUTES * 60
@@ -1919,6 +2292,13 @@ async def collector_loop(db=None, session_factory=None, sleep=None, bot=None):
     logger.info("collector: starting (incremental every %d minutes; "
                 "30-day backfill is a separate collector)",
                 interval // 60)
+
+    # Fix 88: the cross-service request flags (gapfill_request /
+    # catchup_request) are polled by a background task started
+    # here, at least once a minute — the 30-min cycle sleep below
+    # must never be the poll cadence, and the poll must never
+    # block a collection run (the poller is its own task).
+    _ensure_flag_poll_task(db, session_factory)
 
     async def _one_run():
         """One connected incremental run. Returns True on success,
@@ -1929,7 +2309,13 @@ async def collector_loop(db=None, session_factory=None, sleep=None, bot=None):
             _safe_set_state(db, "quotex_last_login", utc_iso(dhaka_now()))
             _safe_set_state(db, "quotex_session", "connected")
             await _capture_payouts(db, session)
-            await run_incremental(db, session)
+            # Fix 88: the fresh open-asset list goes to the stream
+            # refresh, so a new Quotex asset is subscribed to the
+            # live stream on the shared session.
+            await run_incremental(
+                db, session,
+                on_assets=lambda assets: refresh_stream_subscriptions(
+                    session, assets))
             return True
         except quotex_client.QuotexLoginThrottled as exc:
             _safe_set_state(db, "quotex_session",
@@ -1967,11 +2353,17 @@ async def collector_loop(db=None, session_factory=None, sleep=None, bot=None):
                 note_login_throttle(600)
             return False
         finally:
-            try:
-                await session.close()
-            except Exception:
-                pass
-            _safe_set_state(db, "quotex_session", "disconnected (between runs)")
+            # Fix 88: the shared session is NEVER closed between
+            # runs — it stays logged in for the stream and the next
+            # run (and the "disconnected" state line is skipped too:
+            # the session is still connected). Only a throwaway
+            # (non-shared) session is closed here, as before.
+            if not getattr(session, "shared", False):
+                try:
+                    await session.close()
+                except Exception:
+                    pass
+                _safe_set_state(db, "quotex_session", "disconnected (between runs)")
 
     # --- every COLLECTOR_INTERVAL_SECONDS, forever ---
     while True:

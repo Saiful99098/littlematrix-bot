@@ -4,11 +4,11 @@ All flows are state machines stored in context.user_data.
 Data source:
 - DATA_MODE=db (Render): signals + CHECKER + every analysis tool read
   ONLY from the candle database (Postgres on Render, SQLite locally).
-  A background collector fills the DB every 30 minutes; the past
-  30 days are filled by a separate backfill collector (Fix 58).
-  No Quotex login happens for signals, CHECKER
-  or any menu button — that is the anti-429 design, and what lets
-  many members use the bot at once.
+  A separate Collector Worker service fills the DB (Fix 88); the past
+  30 days are filled by its backfill. No Quotex login happens for
+  signals, CHECKER or any menu button — that is the anti-429 design,
+  and what lets many members use the bot at once. Fill Gaps and
+  Catch-Up only write a request flag for the Collector Worker.
 - DATA_MODE=live + Quotex login in .env: fetch yesterday's 1-day
   candles live from Quotex with get_historical_candles() for ANY
   asset the user picks (3-at-a-time for SELECT ALL), cached to
@@ -27,6 +27,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 
 logger = logging.getLogger("littlematrix.handlers")
@@ -570,7 +571,8 @@ _ADMIN_STATS_CACHE = {"at": 0.0, "payload": None, "refreshing": False}
 _ADMIN_STATS_CACHE_TTL = 60.0
 _ADMIN_DASHBOARD_DEFAULT = {
     "stats": {"total": 0, "premium": 0, "free": 0, "online": 0},
-    "free_on": True, "premium_on": True, "learn_on": True}
+    "free_on": True, "premium_on": True, "learn_on": True,
+    "gapfill_last": None, "catchup_last": None}
 
 
 def _fetch_admin_dashboard(database_url, sqlite_path):
@@ -586,10 +588,19 @@ def _fetch_admin_dashboard(database_url, sqlite_path):
         free_on = db.get_state(_BOT_ON_FREE_KEY, "1") != "0"
         premium_on = db.get_state(_BOT_ON_PREMIUM_KEY, "1") != "0"
         learn_on = learning.is_learning_enabled(db)
+        # Fix 88: last Fill Gaps / Catch-Up outcome (the Collector
+        # Worker writes status "done"/"failed" + result +
+        # finished_at into the same request flag it was asked with;
+        # a "pending" flag means the request is still waiting).
+        # Two plain get_state reads — no extra SQL, same DB.
+        gapfill_last = db.get_state("gapfill_request")
+        catchup_last = db.get_state("catchup_request")
     finally:
         db.close()
     return {"stats": stats, "free_on": free_on,
-            "premium_on": premium_on, "learn_on": learn_on}
+            "premium_on": premium_on, "learn_on": learn_on,
+            "gapfill_last": gapfill_last,
+            "catchup_last": catchup_last}
 
 
 async def _refresh_admin_dashboard_cache():
@@ -653,21 +664,63 @@ def _reset_admin_dashboard_cache(payload=None, age=0.0):
     _ADMIN_STATS_CACHE["refreshing"] = False
 
 # user_id -> {"task": asyncio.Task} for a running admin gap-fill.
-# Only one gap-fill runs per owner at a time (a second tap is
-# refused) so the bot never logs into Quotex twice for one job.
+# Only one gap-fill request per owner at a time (a second tap is
+# refused) so the collector never gets two requests for one job.
 _FILL_GAPS_TASK = {}
 
 # user_id -> {"task": asyncio.Task} for a running Catch-Up Mode job
-# (Fix 56): same pattern as _FILL_GAPS_TASK — one tap starts the
-# job in the background, a second tap while it runs is refused.
+# (Fix 88): same pattern as _FILL_GAPS_TASK — one tap writes the
+# request flag in the background, a second tap while it runs is
+# refused.
 _CATCH_UP_TASK = {}
 
 
-def _admin_dashboard_text(stats):
+def _request_outcome_line(label, raw):
+    """One short dashboard line for a Fix 88 collector request
+    flag (gapfill_request / catchup_request): "done" shows the
+    collector's result + finished_at, "pending" shows it is still
+    waiting, "failed" shows the failure. Returns None when there
+    is no flag (or it does not parse) — the dashboard then shows
+    no line at all. Never raises."""
+    if not raw:
+        return None
+    try:
+        flag = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(flag, dict):
+        return None
+    status = str(flag.get("status") or "")
+    result = str(flag.get("result") or "")[:80]
+    finished = str(flag.get("finished_at") or "")[:25]
+    if status == "pending":
+        return f"{label}: requested — waiting for the collector"
+    if status == "done":
+        detail = f" — {html.escape(result)}" if result else ""
+        when = f" ({html.escape(finished)})" if finished else ""
+        return f"{label}: done{detail}{when}"
+    if status == "failed":
+        detail = f" — {html.escape(result)}" if result else ""
+        return f"{label}: failed{detail}"
+    if status:
+        detail = f" — {html.escape(result)}" if result else ""
+        return f"{label}: {html.escape(status)}{detail}"
+    return None
+
+
+def _admin_dashboard_text(stats, gapfill_last=None, catchup_last=None):
     now = datetime.now(candles_db.DHAKA).strftime("%H:%M:%S")
-    return (f"{pe('diamond')}{pe('crown')} BLUE FISH PRIME • ADMIN DASHBOARD\n{DIVIDER}\n"
-            "User counts — auto-refreshes every 10 seconds.\n"
-            f"Updated: {now} (Dhaka)")
+    lines = [f"{pe('diamond')}{pe('crown')} BLUE FISH PRIME • ADMIN DASHBOARD\n{DIVIDER}\n"
+             "User counts — auto-refreshes every 10 seconds.\n"
+             f"Updated: {now} (Dhaka)"]
+    # Fix 88: last Fill Gaps / Catch-Up outcome, one short line
+    # each — only when a request flag exists.
+    for label, raw in (("Gap-fill", gapfill_last),
+                       ("Catch-Up", catchup_last)):
+        line = _request_outcome_line(label, raw)
+        if line:
+            lines.append(line)
+    return "\n".join(lines)
 
 
 def _admin_dashboard_keyboard(stats, free_on=True, premium_on=True,
@@ -718,7 +771,9 @@ async def _admin_dash_loop(bot, chat_id, message_id, user_id):
             try:
                 await bot.edit_message_text(
                     chat_id=chat_id, message_id=message_id,
-                    text=_admin_dashboard_text(payload["stats"]),
+                    text=_admin_dashboard_text(
+                        payload["stats"], payload.get("gapfill_last"),
+                        payload.get("catchup_last")),
                     reply_markup=_admin_dashboard_keyboard(
                         payload["stats"], payload["free_on"],
                         payload["premium_on"], payload["learn_on"]),
@@ -804,7 +859,9 @@ async def _run_admin_dashboard(query, context, user_id):
     _cancel_admin_dash(user_id)
     payload = await _get_admin_dashboard_cached()
     await query.edit_message_text(
-        _admin_dashboard_text(payload["stats"]),
+        _admin_dashboard_text(payload["stats"],
+                              payload.get("gapfill_last"),
+                              payload.get("catchup_last")),
         reply_markup=_admin_dashboard_keyboard(
             payload["stats"], payload["free_on"],
             payload["premium_on"], payload["learn_on"]),
@@ -815,127 +872,82 @@ async def _run_admin_dashboard(query, context, user_id):
     _ADMIN_DASH[user_id] = {"task": task}
 
 
-async def _gap_fill_once(db, date_str, session_factory, assets=None,
-                         now=None):
-    """One gap-fill pass. Returns the fill_gaps() tuple,
-    "rate_limited" on a Quotex 429, or None on any other failure."""
-    session = session_factory()
-    try:
-        await session.connect()
-        return await collector.fill_gaps(db, session, date_str=date_str,
-                                         assets=assets, now=now)
-    except quotex_client.QuotexRateLimited as exc:
-        logger.warning("admin gap-fill: 429 — %s", exc)
-        # Fix 84: record the throttle so Catch-Up defers instead of
-        # firing its 3 logins into the block.
-        collector.note_login_throttle(config.COLLECTOR_429_RETRY_MINUTES * 60)
-        return "rate_limited"
-    except quotex_client.QuotexLoginThrottled as exc:
-        # Fix 87: the throttle activated between _gap_fill_job's
-        # pre-check and this connect() — defer, do not report a
-        # failure. No HTTP request was made.
-        logger.warning("admin gap-fill: login throttled — %s", exc)
-        return "throttled"
-    except Exception as exc:
-        logger.warning("admin gap-fill: run failed: %s", exc)
-        # Fix 84: a login refusal (403) also records the throttle.
-        if collector.is_login_blocked(exc) or collector.is_rate_limited(exc):
-            collector.note_login_throttle(600)
-        return None
-    finally:
-        try:
-            await session.close()
-        except Exception:
-            pass
+async def _gap_fill_job(bot, chat_id, db=None, user_id=None,
+                        date_str=None, assets=None, now=None):
+    """Request a gap-fill from the Collector Worker (Fix 88).
 
-
-async def _gap_fill_job(bot, chat_id, db=None, session_factory=None,
-                        sleep=None, now=None):
-    """Fill today's middle-of-day candle holes, in the background.
-
-    Same login pattern as a collector run: one SharedQuotexSession
-    login, fill_gaps() (3 assets at a time), logout. On 429 it waits
-    10 minutes and retries once, like every other run. First it
-    scans the DB (no login) — if there are no gaps it says so
-    without logging in at all. Sends a progress message, then edits
-    it with the result, so the owner taps Fill Gaps on the dashboard
-    and gets the answer here without leaving Telegram. The result
-    message carries a Back button (the owner, 2026-11-27) — tapping
-    it turns that message back into the main menu. Returns the
-    fill_gaps() tuple, or None when the run failed. Never raises.
+    The main bot NEVER logs in to Quotex any more (Fix 88 split):
+    tapping Fill Gaps writes a "gapfill_request" flag into
+    collector_state and the separate Collector Worker service
+    picks it up and fills the gaps on its one shared Quotex
+    session. First it scans the DB (no login) — if there are no
+    gaps it says so without writing a request. Sends a progress
+    message, then edits it with the result, so the owner taps
+    Fill Gaps on the dashboard and gets the answer here without
+    leaving Telegram. The result message carries a Back button
+    (the owner, 2026-11-27) — tapping it turns that message back
+    into the main menu. Returns the request dict, or None when
+    nothing was requested (no gaps, or the flag could not be
+    written). Never raises.
     """
     db = db or _db()
-    session_factory = session_factory or collector.SharedQuotexSession
-    sleep = sleep or asyncio.sleep
-    now = now or collector.dhaka_now()
-    date_str = now.strftime("%Y-%m-%d")
+    if date_str is None:
+        date_str = (now.strftime("%Y-%m-%d") if now is not None
+                    else _today_date_str())
     msg = None
     try:
         msg = await bot.send_message(
             chat_id=chat_id,
-            text=f"{pe('refresh')} Gap-fill started for {date_str} — "
+            text=f"{pe('refresh')} Gap-fill requested for {date_str} — "
                  "scanning for missing candles…",
             parse_mode="HTML")
     except Exception:
         pass
     # Scan first (DB reads only, no Quotex login): if nothing is
-    # missing there is no reason to log in.
-    try:
-        wanted = [asset for asset in db.get_assets()
-                  if collector.find_gaps(db, asset, date_str, now=now)]
-    except Exception as exc:
-        logger.warning("admin gap-fill: scan failed: %s", exc)
-        wanted = None
+    # missing there is no reason to ask the collector.
+    if assets is None:
+        try:
+            wanted = [asset for asset in db.get_assets()
+                      if collector.find_gaps(db, asset, date_str, now=now)]
+        except Exception as exc:
+            logger.warning("admin gap-fill: scan failed: %s", exc)
+            wanted = None
+    else:
+        wanted = list(assets)
     if wanted == []:
         text = (f"{pe('check')} Gap-fill for {date_str}: no gaps found — "
                 "all candles are already complete.")
-        result = (0, 0, 0)
-    elif collector.login_throttle_active():
-        # Fix 84: do not fire a login into an active throttle — the
-        # stream or the collector already recorded one. The owner
-        # retries once it clears; the 30-min collector keeps the DB
-        # fed meanwhile. No login is started at all.
-        result = "throttled"
-        text = (f"{pe('warning')} Gap-fill skipped — Quotex login is "
-                "throttled right now, please try again later.")
+        result = None
     else:
-        result = await _gap_fill_once(db, date_str, session_factory,
-                                      assets=wanted, now=now)
-        if result == "rate_limited":
-            if msg is not None:
-                try:
-                    await bot.edit_message_text(
-                        chat_id=chat_id, message_id=msg.message_id,
-                        text=f"{pe('warning')} Gap-fill hit a Quotex 429 — "
-                             f"retrying once in "
-                             f"{config.COLLECTOR_429_RETRY_MINUTES} minutes…",
-                        parse_mode="HTML")
-                except Exception:
-                    pass
-            await sleep(config.COLLECTOR_429_RETRY_MINUTES * 60)
-            result = await _gap_fill_once(db, date_str, session_factory,
-                                          assets=wanted, now=now)
-        if result is None or result == "rate_limited":
-            text = (f"{pe('cross')} Gap-fill for {date_str} failed — "
-                    "please try again later.")
-        elif result == "throttled":
-            # Fix 87: the throttle activated mid-run — same
-            # message as the pre-check defer above.
-            text = (f"{pe('warning')} Gap-fill skipped — Quotex login is "
-                    "throttled right now, please try again later.")
-        elif result == (0, 0, 0):
-            # Gaps were found by the scan but the fetches stored
-            # nothing — say so honestly instead of "no gaps".
-            n_gaps = sum(len(collector.find_gaps(db, a, date_str, now=now))
-                         for a in wanted)
-            text = (f"{pe('warning')} Gap-fill for {date_str} found "
-                    f"{n_gaps} missing minute(s) but could not fetch "
-                    "them — please try again later.")
+        request = {
+            "request_id": uuid.uuid4().hex,
+            "date": date_str,
+            # A list = only these assets; null = all gaps for the date
+            # (the scan failed, so the collector scans itself).
+            "assets": wanted,
+            "requested_at": datetime.now(timezone.utc).isoformat(),
+            "requested_by": (int(user_id) if user_id is not None
+                             else int(chat_id)),
+            "status": "pending",
+        }
+        try:
+            db.set_state("gapfill_request", json.dumps(request))
+        except Exception as exc:
+            logger.warning("admin gap-fill: flag write failed: %s", exc)
+            text = (f"{pe('cross')} Gap-fill request for {date_str} "
+                    "failed — the request could not be saved, please "
+                    "try again later.")
+            result = None
         else:
-            assets, gaps, candles = result
-            text = (f"{pe('check')} Gap-fill for {date_str} done: "
-                    f"{assets} asset(s), {gaps} gap(s), "
-                    f"{candles} new candles.")
+            result = request
+            if wanted is None:
+                text = (f"{pe('check')} Gap-fill requested for {date_str} "
+                        "— the collector will scan for gaps and fill "
+                        "the missing candles.")
+            else:
+                text = (f"{pe('check')} Gap-fill requested for {date_str}: "
+                        f"{len(wanted)} asset(s) with gaps — the "
+                        "collector will fill the missing candles.")
     # The result carries a Back button (the owner, 2026-11-27): the
     # result text would otherwise sit in the chat below the menu
     # forever. Tapping Back edits THIS message into the main menu,
@@ -960,70 +972,53 @@ async def _gap_fill_job(bot, chat_id, db=None, session_factory=None,
                                    reply_markup=back_keyboard())
         except Exception:
             pass
-    return result if isinstance(result, tuple) else None
+    return result
 
 
-async def _catch_up_job(bot, chat_id, db=None, session_factory=None,
-                        now=None):
-    """3-session catch-up mode (Fix 56), in the background.
+async def _catch_up_job(bot, chat_id, db=None, user_id=None, now=None):
+    """Request a Catch-Up run from the Collector Worker (Fix 88).
 
-    The owner taps Catch-Up Mode on the admin dashboard when a lot
-    of data is missing. collector.run_catch_up() does the work:
-    three dedicated sessions (live / backfill / incremental),
-    logged in sequentially, collecting the missing data in
-    parallel, verifying completeness, then closing all three
-    sessions and returning to 1-session normal mode. Sends a
-    progress message, then edits it with the result, so the owner
-    gets the answer here without leaving Telegram. The result
-    message carries a Back button, like the gap-fill result.
-    Never raises.
+    The main bot NEVER logs in to Quotex any more (Fix 88 split):
+    tapping Catch-Up Mode writes a "catchup_request" flag into
+    collector_state and the separate Collector Worker service
+    picks it up and collects the missing data on its one shared
+    Quotex session — no "3 sessions" any more (that was the old
+    Fix 56 in-process catch-up, which logged in 3 times from this
+    process). Sends a progress message, then edits it with the
+    result, so the owner gets the answer here without leaving
+    Telegram. The result message carries a Back button, like the
+    gap-fill result. Returns the request dict, or None when the
+    flag could not be written. Never raises.
     """
     db = db or _db()
-    session_factory = session_factory or collector.SharedQuotexSession
-    now = now or collector.dhaka_now()
     msg = None
     try:
         msg = await bot.send_message(
             chat_id=chat_id,
-            text=f"{pe('lightning')} Catch-Up Mode started — 3 sessions "
-                 "(live / backfill / incremental) collecting the missing "
-                 "data…",
+            text=f"{pe('lightning')} Catch-Up Mode requested — asking "
+                 "the collector to collect the missing data…",
             parse_mode="HTML")
     except Exception:
         pass
+    request = {
+        "request_id": uuid.uuid4().hex,
+        "requested_at": datetime.now(timezone.utc).isoformat(),
+        "requested_by": (int(user_id) if user_id is not None
+                         else int(chat_id)),
+        "status": "pending",
+    }
     try:
-        result = await collector.run_catch_up(
-            db, session_factory=session_factory, now=now)
-    except Exception as exc:  # noqa: BLE001 - never raise out of a job
-        logger.warning("admin catch-up: run crashed: %s", exc)
-        result = {"started": False, "complete": False,
-                  "reason": f"crashed: {exc}"}
-    if result.get("reason") == "already running":
-        text = (f"{pe('warning')} Catch-Up Mode is already running — "
-                "please wait for it to finish.")
-    elif not result.get("needed"):
-        text = (f"{pe('check')} Catch-Up Mode: no significant gaps — "
-                "nothing to collect.")
-    elif not result.get("started"):
-        text = (f"{pe('cross')} Catch-Up Mode failed to start: "
-                f"{result.get('reason', 'unknown')}.")
-    elif result.get("complete"):
-        text = (f"{pe('check')} Catch-Up Mode done: "
-                f"{result.get('passes', 0)} pass(es), "
-                f"{result.get('candles_inserted', 0)} new candles — "
-                "all data filled, back to 1 session (normal mode).")
+        db.set_state("catchup_request", json.dumps(request))
+    except Exception as exc:
+        logger.warning("admin catch-up: flag write failed: %s", exc)
+        text = (f"{pe('cross')} Catch-Up Mode request failed — the "
+                "request could not be saved, please try again later.")
+        result = None
     else:
-        failures = result.get("session_failures") or {}
-        fail_note = (" Sessions failed: " + ", ".join(
-            f"{k} ({v})" for k, v in failures.items())
-            if failures else "")
-        text = (f"{pe('warning')} Catch-Up Mode finished with gaps "
-                f"remaining: {result.get('missing_minutes_after', 0)} "
-                "missing minute(s) today, "
-                f"{result.get('incomplete_days_after', 0)} incomplete "
-                f"day(s) — {result.get('candles_inserted', 0)} new "
-                f"candles collected.{fail_note} The separate backfill "
-                "collector will retry what is left.")
+        result = request
+        text = (f"{pe('check')} Catch-Up Mode requested — the collector "
+                "will run it on its one shared session and fill the "
+                "missing data.")
     if msg is not None:
         try:
             await bot.edit_message_text(chat_id=chat_id,
@@ -2491,25 +2486,26 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode="HTML")
             return
         task = asyncio.create_task(_gap_fill_job(
-            context.bot, query.message.chat_id))
+            context.bot, query.message.chat_id, user_id=user.id))
         _FILL_GAPS_TASK[user.id] = {"task": task}
         task.add_done_callback(
             lambda _t: _FILL_GAPS_TASK.pop(user.id, None))
         return
 
     if data == "admin_catch_up":
-        # 3-session catch-up mode (Fix 56). Same guards as Fill
-        # Gaps: owner-only (a crafted callback could still reach
-        # this), one run at a time. The collector itself also
-        # refuses a second concurrent run (its _CATCH_UP_RUNNING
-        # flag covers a catch-up auto-started by the loop).
+        # Catch-Up Mode (Fix 88): the job only writes a DB flag —
+        # the Collector Worker runs it on its one shared session.
+        # Same guards as Fill Gaps: owner-only (a crafted callback
+        # could still reach this), one run at a time. The in-process
+        # collector.catch_up_running() check is gone: no catch-up
+        # ever runs in this process any more, so that flag would
+        # always be False here — the worker owns the running state.
         if not _is_admin(user.id):
             await query.edit_message_text(
                 "Only the owner can run Catch-Up Mode.",
                 reply_markup=back_keyboard(), parse_mode="HTML")
             return
-        if (user.id in _CATCH_UP_TASK
-                or collector.catch_up_running()):
+        if user.id in _CATCH_UP_TASK:
             await context.bot.send_message(
                 chat_id=query.message.chat_id,
                 text=f"{pe('warning')} Catch-Up Mode is already running — "
@@ -2517,7 +2513,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode="HTML")
             return
         task = asyncio.create_task(_catch_up_job(
-            context.bot, query.message.chat_id))
+            context.bot, query.message.chat_id, user_id=user.id))
         _CATCH_UP_TASK[user.id] = {"task": task}
         task.add_done_callback(
             lambda _t: _CATCH_UP_TASK.pop(user.id, None))

@@ -46,6 +46,7 @@ e) Catch-Up skips a throttled session (job returns, no raise)
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -209,8 +210,10 @@ def test_stream_loop_throttled_branch():
 
 def test_catch_up_and_fill_gaps_defer():
     """e) Catch-Up skips a throttled session (the job returns its
-    dict, no raise) and Fill Gaps reports "throttled" when the
-    throttle activates mid-run (no crash, no login)."""
+    dict, no raise) and Fill Gaps writes a request flag for the
+    Collector Worker instead of logging in (Fix 88 — the main
+    bot has no Quotex session any more, so _gap_fill_once is
+    gone and no login is attempted at all)."""
     collector.clear_login_throttle()
     # e1) Catch-Up: throttle NOT active at start (so it does not
     # defer at the top), but every session's connect() defers.
@@ -236,26 +239,30 @@ def test_catch_up_and_fill_gaps_defer():
     assert session.connects == 3, \
         f"all 3 sessions must attempt (and defer): {session.connects}"
     assert len(result["session_failures"]) == 3, result
-    # e2) Fill Gaps: the throttle activates between the job's
-    # pre-check and the connect() — _gap_fill_once returns
-    # "throttled" and the job tells the owner to retry later.
+    # e2) Fill Gaps (Fix 88): the main bot no longer logs in at
+    # all — _gap_fill_once is gone. The job writes a pending
+    # gapfill_request flag for the Collector Worker and tells the
+    # owner it was requested. No session is created.
     db2, tmp2 = _tmp_db()
     date = "2026-11-27"
     now2 = datetime(2026, 11, 27, 19, 30, tzinfo=DHAKA)
     gap2 = {f"02:{m:02d}" for m in range(41, 60)}
     _load_today_with_gaps(db2, "USDPHP_otc", date, gap2,
                           seed_base=100, up_to="19:30")
-    once = asyncio.run(handlers._gap_fill_once(
-        db2, date, lambda: _ThrottledSession()))
-    assert once == "throttled", once
+    assert not hasattr(handlers, "_gap_fill_once"), \
+        "_gap_fill_once must be gone (Fix 88: no login in main bot)"
     bot = _RecordingBot()
     job_result = asyncio.run(handlers._gap_fill_job(
-        bot, 999, db=db2,
-        session_factory=lambda: _ThrottledSession(), now=now2))
-    assert job_result is None, job_result
-    assert any("throttled" in (t or "") for t in bot.edits), bot.edits
+        bot, 999, db=db2, user_id=999, now=now2))
+    assert isinstance(job_result, dict), job_result
+    flag = json.loads(db2.get_state("gapfill_request"))
+    assert flag["status"] == "pending", flag
+    assert flag["date"] == date, flag
+    assert flag["assets"] == ["USDPHP_otc"], flag
+    assert any("Gap-fill requested" in (t or "") for t in bot.edits), \
+        bot.edits
     print("PASS e) Catch-Up skips throttled sessions, Fill Gaps "
-          "reports throttled (no crash, no login)")
+          "writes a request flag (no login)")
 
 
 if __name__ == "__main__":
